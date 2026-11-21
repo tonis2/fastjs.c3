@@ -113,6 +113,32 @@ fn void value_encoding() @test
 	test::eq(rt::double_value(-double::inf).is_double(), true);
 }
 
+fn void heap_pointer_tags_round_trip() @test
+{
+	// Made-up pointers carrying Android's heap tag: arithmetic only, never dereferenced.
+	void* tagged = (void*)(uptr)0xB400_0071_2345_6780UL;
+	void* plain = rt::strip_top_byte(tagged);
+	test::eq((ulong)(uptr)plain, 0x0000_0071_2345_6780UL);
+	test::eq((ulong)(uptr)rt::with_top_byte(plain, 0xB400_0000_0000_0000UL), 0xB400_0071_2345_6780UL);
+	Value v = rt::pointer_value(rt::TAG_OBJECT, plain);
+	test::eq((ulong)v >> 48, rt::TAG_OBJECT);
+	test::eq(v.as_pointer(), plain);
+}
+
+fn void unboxing_gives_back_the_allocated_pointer() @test
+{
+	Heap h;
+	h.init();
+	defer h.free();
+	JsString* small = h.string_from_utf8("short")!!;
+	test::eq(rt::string_value(small).as_string(), small);
+	// Long enough to be a block of its own rather than a slice of a page.
+	char[400] text;
+	mem::set(&text, 'x', 400);
+	JsString* big = h.string_from_utf8((String)text[..])!!;
+	test::eq(rt::string_value(big).as_string(), big);
+}
+
 fn void number_to_string_matches_node() @test
 {
 	char[40] buf;

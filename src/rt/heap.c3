@@ -54,7 +54,10 @@ struct Heap
 	GcHeader*[SIZE_CLASSES] free_lists;
 	char* page_next;
 	char* page_end;
+	// As libc returned them, so they can be given back.
 	List {char*} pages;
+	// The top byte libc tags heap pointers with, kept off GC blocks (see untagged).
+	ulong ptr_tag;
 	// Shape-tree root for objects with a null prototype.
 	Shape* null_root;
 }
@@ -83,7 +86,7 @@ fn void Heap.free(&self)
 		{
 			GcHeader* next = h.next;
 			finalize(h);
-			if (h.size > MAX_SMALL_BLOCK) free(h);
+			if (h.size > MAX_SMALL_BLOCK) free(self.tagged(h));
 			h = next;
 		}
 	}
@@ -318,12 +321,49 @@ const usz PAGE_SIZE = 64 * 1024;
 
 fn usz size_class(usz size) @inline => (size + 15) / 16 - 1;
 
+// Android's libc tags heap pointers in their top byte, which a Value has no room for: the
+// pointer unboxed from a Value would differ from the one kept in a field. So GC blocks are
+// kept untagged, and get the tag back before free.
+const bool HEAP_TAGS = env::ANDROID && env::AARCH64;
+const ulong TOP_BYTE = 0xFF00_0000_0000_0000;
+
+fn void* strip_top_byte(void* p) @inline => (void*)(uptr)((ulong)(uptr)p & ~TOP_BYTE);
+fn void* with_top_byte(void* p, ulong tag) @inline => (void*)(uptr)((ulong)(uptr)p | tag);
+
+<*
+ A pointer straight from libc, with its tag remembered and taken off.
+*>
+fn void* Heap.untagged(&self, void* p) @inline
+{
+	$if HEAP_TAGS:
+		ulong tag = (ulong)(uptr)p & TOP_BYTE;
+		// One tag for every block is what lets free put it back; memory tagging breaks that.
+		if (self.blocks > 0 && tag != self.ptr_tag) abort("fastjs: libc changed its heap pointer tag");
+		self.ptr_tag = tag;
+		return strip_top_byte(p);
+	$else
+		return p;
+	$endif
+}
+
+<*
+ A GC block's pointer as libc handed it out, for free.
+*>
+fn void* Heap.tagged(&self, void* p) @inline
+{
+	$if HEAP_TAGS:
+		return with_top_byte(p, self.ptr_tag);
+	$else
+		return p;
+	$endif
+}
+
 <*
  A zeroed block of at least size bytes.
 *>
 fn GcHeader* Heap.block_alloc(&self, usz size)
 {
-	if (size > MAX_SMALL_BLOCK) return (GcHeader*)mem::calloc((sz)size);
+	if (size > MAX_SMALL_BLOCK) return (GcHeader*)self.untagged(mem::calloc((sz)size));
 	usz c = size_class(size);
 	GcHeader* h = self.free_lists[c];
 	usz rounded = (c + 1) * 16;
@@ -339,8 +379,8 @@ fn GcHeader* Heap.block_alloc(&self, usz size)
 		self.spill_page();
 		char* page = mem::calloc(PAGE_SIZE);
 		self.pages.push(page);
-		self.page_next = page;
-		self.page_end = page + PAGE_SIZE;
+		self.page_next = self.untagged(page);
+		self.page_end = self.page_next + PAGE_SIZE;
 	}
 	h = (GcHeader*)self.page_next;
 	self.page_next += (sz)rounded;
@@ -351,7 +391,7 @@ fn void Heap.block_free(&self, GcHeader* h, usz size)
 {
 	if (size > MAX_SMALL_BLOCK)
 	{
-		free(h);
+		free(self.tagged(h));
 		return;
 	}
 	usz c = size_class(size);
