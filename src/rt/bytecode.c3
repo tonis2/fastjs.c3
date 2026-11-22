@@ -238,8 +238,10 @@ struct FunctionProto
 	FunctionProto*[] protos;
 	CaptureSource[] captures;
 	Handler[] handlers;
-	// Sorted by pc; only read when a call or iteration fails.
+	// Sorted by pc; only read when a call or iteration fails. Their text is
+	// slices of `site_text`, which the proto owns.
 	SiteName[] site_names;
+	String site_text;
 	uint nparams;
 	// Function.length: parameters before the first default or rest.
 	uint length;
@@ -257,6 +259,11 @@ struct FunctionProto
 
 fn bool FunctionProto.is_constructor(&self) => !self.is_arrow && (!self.is_method || self.is_class_constructor) && !self.is_generator && !self.is_async;
 
+<*
+ Free the functions this one holds. Its own slices share the allocation the
+ proto is at the front of (`compile::new_proto`), so the owner's `free(p)`
+ after this returns them.
+*>
 fn void FunctionProto.free(&self)
 {
 	foreach (p : self.protos)
@@ -264,16 +271,6 @@ fn void FunctionProto.free(&self)
 		p.free();
 		free(p);
 	}
-	free(self.code);
-	free(self.ics);
-	free(self.lines);
-	free(self.consts);
-	free(self.protos);
-	free(self.captures);
-	free(self.handlers);
-	foreach (n : self.site_names) free(n.text);
-	free(self.site_names);
-	free(self.name);
 }
 
 <*

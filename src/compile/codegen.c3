@@ -47,6 +47,13 @@ struct JumpCtx
 	Node* labels;
 }
 
+struct SiteSpan
+{
+	uint pc;
+	uint start;
+	uint len;
+}
+
 struct FuncState
 {
 	FuncState* parent;
@@ -56,7 +63,10 @@ struct FuncState
 	List {Value} consts;
 	List {FunctionProto*} protos;
 	List {Handler} handlers;
-	List {SiteName} site_names;
+	// How the source wrote each call's callee: `sites` indexes `site_text`, and
+	// both are copied into the proto's block (`new_proto`).
+	List {SiteSpan} sites;
+	DString site_text;
 	uint free_reg;
 	uint max_reg;
 	uint line;
@@ -390,12 +400,16 @@ fn void? Codegen.enter_scope(&self, Scope* s)
 fn void Codegen.begin_function(&self, FuncState* fs, FuncInfo* info)
 {
 	*fs = { .parent = self.fs, .info = info, .line = info.node.line };
-	fs.code.init(mem);
-	fs.lines.init(mem);
-	fs.consts.init(mem);
-	fs.protos.init(mem);
-	fs.handlers.init(mem);
-	fs.site_names.init(mem);
+	// On the compile's arena: these are copied into the proto at the end of the
+	// function and gone with it, and grown one entry at a time on the heap they
+	// were most of the allocations a compile made.
+	fs.code.init(self.arena);
+	fs.lines.init(self.arena);
+	fs.consts.init(self.arena);
+	fs.protos.init(self.arena);
+	fs.handlers.init(self.arena);
+	fs.sites.init(self.arena);
+	fs.site_text.init(self.arena, 256);
 	self.fs = fs;
 }
 
@@ -405,16 +419,73 @@ fn void Codegen.begin_function(&self, FuncState* fs, FuncInfo* info)
 *>
 fn void Codegen.name_site(&self, Node* e)
 {
-	DString out;
-	out.init(mem);
-	site_text(&out, e);
-	self.fs.site_names.push({ .pc = self.pc(), .text = out.copy_str(mem) });
-	out.free();
+	sz start = self.fs.site_text.len();
+	site_text(&self.fs.site_text, e);
+	self.fs.sites.push({ .pc = self.pc(), .start = (uint)start, .len = (uint)(self.fs.site_text.len() - start) });
 }
 
 fn void Codegen.name_spread_argument(&self)
 {
-	self.fs.site_names.push({ .pc = self.pc(), .text = rt::SPREAD_ARGUMENT_SITE.copy(mem) });
+	sz start = self.fs.site_text.len();
+	self.fs.site_text.append(rt::SPREAD_ARGUMENT_SITE);
+	self.fs.sites.push({ .pc = self.pc(), .start = (uint)start, .len = (uint)rt::SPREAD_ARGUMENT_SITE.len });
+}
+
+// Where the next slice of a proto's block starts: 16-aligned, which covers every
+// element type in it.
+fn sz place(sz* size, sz bytes) @local
+{
+	sz at = (*size + 15) & ~(sz)15;
+	*size = at + bytes;
+	return at;
+}
+
+<*
+ The finished function in one allocation: the proto, then every slice it owns,
+ so the owner's `free(p)` gives all of it back and `FunctionProto.free` frees
+ only the functions it holds. One allocation rather than eleven matters to a
+ host that tracks each one; a compile of three.c3's prelude made about sixteen
+ thousand here. The name and the site text are zero-terminated, as a copy was.
+
+ @param [&in] fs : "The function just compiled"
+ @param name : "Copied into the block"
+ @param captures : "How many captures the function reads; filled in by the caller"
+*>
+fn FunctionProto* new_proto(FuncState* fs, String name, sz captures)
+{
+	sz size = FunctionProto::size;
+	sz code_at = place(&size, fs.code.len() * uint::size);
+	sz ics_at = place(&size, fs.code.len() * IcEntry::size);
+	sz lines_at = place(&size, fs.lines.len() * uint::size);
+	sz consts_at = place(&size, fs.consts.len() * Value::size);
+	sz protos_at = place(&size, fs.protos.len() * uptr::size);
+	sz handlers_at = place(&size, fs.handlers.len() * Handler::size);
+	sz captures_at = place(&size, captures * CaptureSource::size);
+	sz sites_at = place(&size, fs.sites.len() * SiteName::size);
+	sz text_at = place(&size, fs.site_text.len() + 1);
+	sz name_at = place(&size, name.len + 1);
+	char* block = mem::calloc(size);
+
+	FunctionProto* p = (FunctionProto*)block;
+	p.code = ((uint*)(block + code_at))[:fs.code.len()];
+	p.code[..] = fs.code.array_view()[..];
+	p.ics = ((IcEntry*)(block + ics_at))[:fs.code.len()];
+	p.lines = ((uint*)(block + lines_at))[:fs.lines.len()];
+	p.lines[..] = fs.lines.array_view()[..];
+	p.consts = ((Value*)(block + consts_at))[:fs.consts.len()];
+	p.consts[..] = fs.consts.array_view()[..];
+	p.protos = ((FunctionProto**)(block + protos_at))[:fs.protos.len()];
+	p.protos[..] = fs.protos.array_view()[..];
+	p.handlers = ((Handler*)(block + handlers_at))[:fs.handlers.len()];
+	p.handlers[..] = fs.handlers.array_view()[..];
+	p.captures = ((CaptureSource*)(block + captures_at))[:captures];
+	p.site_text = (String)((char*)(block + text_at))[:fs.site_text.len()];
+	p.site_text[..] = fs.site_text.str_view()[..];
+	p.site_names = ((SiteName*)(block + sites_at))[:fs.sites.len()];
+	foreach (i, site : fs.sites) p.site_names[i] = { .pc = site.pc, .text = p.site_text[site.start:site.len] };
+	p.name = (String)((char*)(block + name_at))[:name.len];
+	p.name[..] = name[..];
+	return p;
 }
 
 fn void site_text(DString* out, Node* e)
@@ -506,25 +577,16 @@ fn void FuncState.free_parts(&self)
 	self.consts.free();
 	self.protos.free();
 	self.handlers.free();
-	foreach (n : self.site_names) free(n.text);
-	self.site_names.free();
+	self.sites.free();
+	self.site_text.free();
 }
-
-macro copy_list(list) => @clone_slice(list.array_view());
 
 fn FunctionProto* Codegen.end_function(&self, FuncState* fs, Node* node, String name, uint nparams, bool has_rest)
 {
-	FunctionProto* p = mem::new(FunctionProto);
-	p.name = name.copy(mem);
+	FuncState* parent = fs.parent;
+	// A module function's captures are its module's boxes, wired up when it is linked.
+	FunctionProto* p = new_proto(fs, name, parent ? fs.info.captures.len() : 0);
 	p.source_name = self.source_name;
-	p.code = copy_list(fs.code);
-	p.ics = mem::new_array(IcEntry, p.code.len);
-	p.lines = copy_list(fs.lines);
-	p.consts = copy_list(fs.consts);
-	p.protos = copy_list(fs.protos);
-	p.handlers = copy_list(fs.handlers);
-	p.site_names = copy_list(fs.site_names);
-	fs.site_names.clear();
 	p.nparams = nparams;
 	foreach (param : node.list)
 	{
@@ -544,28 +606,18 @@ fn FunctionProto* Codegen.end_function(&self, FuncState* fs, Node* node, String 
 		p.is_class_constructor = node.flags.class_constructor;
 		p.is_derived = node.flags.derived;
 	}
-	CaptureSource[] captures = mem::new_array(CaptureSource, fs.info.captures.len());
-	FuncState* parent = fs.parent;
-	// A module function's captures are its module's boxes, wired up when it is linked.
-	if (!parent)
-	{
-		free(captures);
-		captures = {};
-	}
 	foreach (i, b : parent ? fs.info.captures.array_view() : {})
 	{
 		if (b.func == parent.info)
 		{
-			captures[i] = { .from_capture = false, .index = (uint)b.reg };
+			p.captures[i] = { .from_capture = false, .index = (uint)b.reg };
 			continue;
 		}
 		foreach (j, pc : parent.info.captures)
 		{
-			if (pc == b) captures[i] = { .from_capture = true, .index = (uint)j };
+			if (pc == b) p.captures[i] = { .from_capture = true, .index = (uint)j };
 		}
 	}
-	p.captures = captures.len ? captures : {};
-	if (!captures.len) free(captures);
 	fs.protos.clear();
 	fs.free_parts();
 	self.fs = fs.parent;
@@ -745,17 +797,8 @@ fn FunctionProto*? Codegen.compile_program(&self, Node* program)
 	{
 		self.emit_abc(RETUNDEF, 0);
 	}
-	FunctionProto* p = mem::new(FunctionProto);
-	p.name = "<script>".copy(mem);
+	FunctionProto* p = new_proto(&fs, "<script>", 0);
 	p.source_name = self.source_name;
-	p.code = copy_list(fs.code);
-	p.ics = mem::new_array(IcEntry, p.code.len);
-	p.lines = copy_list(fs.lines);
-	p.consts = copy_list(fs.consts);
-	p.protos = copy_list(fs.protos);
-	p.handlers = copy_list(fs.handlers);
-	p.site_names = copy_list(fs.site_names);
-	fs.site_names.clear();
 	p.nregs = fs.max_reg + 1;
 	p.line = 1;
 	fs.protos.clear();
