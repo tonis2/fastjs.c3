@@ -172,12 +172,29 @@ fn void modules() @test
 	check("const x = await f();", "const x = (await f());", true);
 	check_error("import a from 'b';", "'import' is only allowed at the top level of a module");
 	check_error("export * as from 'b';", "expected 'from' but found ''b''", true);
-	// import() is an expression, in a script as in a module; import.meta and options are not.
+	// import() is an expression, in a script as in a module; import options are not.
 	check("const m = import('./x.js');", "const m = import('./x.js');");
 	check("import(name).then(f);", "import(name).then(f);", true);
 	check("async function g() { return (await import(p)).x; }", "async function g() {\n\treturn (await import(p)).x;\n}");
-	check_error("import.meta;", "import.meta is not supported", true);
 	check_error("import('./x.js', { with: {} });", "import() takes one argument; import options are not supported");
+}
+
+fn void import_meta() @test
+{
+	check("import.meta;", "import.meta;", true);
+	check("import.meta.url;", "import.meta.url;", true);
+	check("const u = import.meta['url'];", "const u = import.meta['url'];", true);
+	check("typeof import.meta;", "(typeof import.meta);", true);
+	check("const { dirname } = import.meta;", "const {dirname} = import.meta;", true);
+	check("import.meta.x = 1;", "(import.meta.x = 1);", true);
+	check("function f() { return () => import.meta; }", "function f() {\n\treturn (() => import.meta);\n}", true);
+	check("import { a } from 'b'; import.meta.a = a;", "import {a} from \"b\";\n(import.meta.a = a);", true);
+	// An early error in a script, wherever it is.
+	check_error("import.meta;", "'import.meta' is only allowed in a module");
+	check_error("function f() { return import.meta.url; }", "'import.meta' is only allowed in a module");
+	check_error("import.meta = 1;", "invalid assignment target", true);
+	check_error("import.metal;", "expected 'meta' but found 'metal'", true);
+	check_error("import.meta++;", "invalid increment or decrement target", true);
 }
 
 fn void dropped_features() @test

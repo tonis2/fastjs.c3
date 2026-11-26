@@ -35,12 +35,13 @@ fn ModuleRecord*? compile_module(Vm* vm, String source, String name, CompileErro
 	m.source = source.copy(mem);
 	m.namespace = rt::UNDEFINED;
 	m.promise = rt::UNDEFINED;
+	m.meta = rt::UNDEFINED;
 	m.requests.init(mem);
 	m.deps.init(mem);
 	List {HoistedFunction} hoisted;
 	hoisted.init(mem);
 	defer hoisted.free();
-	Codegen g = { .vm = vm, .arena = &arena, .source_name = m.name, .source_text = m.source };
+	Codegen g = { .vm = vm, .arena = &arena, .source_name = m.name, .source_text = m.source, .module_record = m };
 	FunctionProto*? main = g.compile_module(program, &hoisted);
 	if (catch main)
 	{

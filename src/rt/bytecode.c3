@@ -92,6 +92,7 @@ enum Op : char
 	NEWTARGET,      // A    r[a] = new.target
 	CURRENTFN,      // A    r[a] = the running function (a named function expression's own name)
 	DYNIMPORT,      // AB   r[a] = import(r[b]): a promise, resolved against the running function's source_name
+	IMPORTMETA,     // A    r[a] = import.meta of the running function's module
 
 	DEFCLASS,       // ABC  set up class r[a] extending r[b] (c = 1 if it has `extends`); r[a+1] = its prototype
 	DEFMETHOD,      // ABC  define non-enumerable method r[c] as r[a][r[b]], with r[a] as its home object
@@ -228,6 +229,8 @@ struct FunctionProto
 {
 	String name;
 	String source_name;
+	// The module record that owns it, where IMPORTMETA finds import.meta; null in a script.
+	ModuleRecord* module_record;
 	// Its source text, for Function.prototype.toString: a slice of the owning script's copy.
 	String source;
 	uint[] code;

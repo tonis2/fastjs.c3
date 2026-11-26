@@ -1,5 +1,5 @@
 module api_test;
-import std::io, std::math, fastjs::js, fastjs::js::opt;
+import std::io, std::io::file, std::io::path, std::math, fastjs::js, fastjs::js::opt;
 
 // The embedding API, used the way three.c3 uses it.
 
@@ -308,6 +308,260 @@ fn void test_modules() @test
 	if (try js.eval("import { N } from 'app:lib/n.js';", "game.js", MODULE)) assert(false, "should be refused");
 	String refused = js.take_error(tmem);
 	assert(refused.contains("cannot import"), "got %s", refused);
+}
+
+// ---- the whole disk as a root, and import.meta ----
+
+// Under `build/`, which is gitignored: a test may not write into the repo.
+const String DISK_FIXTURES = "build/test-disk-root";
+
+<*
+ Write each (path, source) under DISK_FIXTURES, with "@ROOT@" in a source replaced by the
+ fixtures' absolute path, and return that path, in temp memory.
+*>
+fn String write_fixtures(String[2][] files)
+{
+	(void)path::rmtree((Path)DISK_FIXTURES);
+	String root = string::tformat("%s/%s", (String)path::tcwd()!!, DISK_FIXTURES);
+	foreach (f : files)
+	{
+		String name = string::tformat("%s/%s", DISK_FIXTURES, f[0]);
+		path::mkdir((Path)name[:name.rindex_of_char('/')!!], recursive: true)!!;
+		file::save(name, f[1].treplace("@ROOT@", root))!!;
+	}
+	return root;
+}
+
+macro String @on_disk(#base, #name)
+{
+	String? answer = js::resolve_disk_module(#base, #name, tmem);
+	if (catch err = answer) return string::tformat("<%s>", err);
+	return answer;
+}
+
+fn void test_disk_root_resolution() @test
+{
+	@pool()
+	{
+		test::eq(@on_disk("/home/me/game/main.js", "./x.js"), "/home/me/game/x.js");
+		test::eq(@on_disk("/home/me/game/main.js", "lib/z.js"), "/home/me/game/lib/z.js");
+		test::eq(@on_disk("/home/me/game/main.js", "../shared/y.js"), "/home/me/shared/y.js");
+		test::eq(@on_disk("/home/me/game/main.js", "/opt/kit/a.js"), "/opt/kit/a.js");
+		test::eq(@on_disk("/home/me/game/main.js", "./a/../b.js"), "/home/me/game/b.js");
+		test::eq(@on_disk("/home/me/game/main.js", ".//a/./b.js"), "/home/me/game/a/b.js");
+		test::eq(@on_disk("/main.js", "./top.js"), "/top.js");
+		test::eq(@on_disk("", "kit/a.js"), "/kit/a.js");
+		test::eq(@on_disk("/home/main.js", "../../x.js"), "<js::MODULE_ESCAPES_ROOT>");
+		test::eq(@on_disk("/home/me/main.js", "/../x.js"), "<js::MODULE_ESCAPES_ROOT>");
+		test::eq(@on_disk("/home/me/main.js", ""), "<js::MODULE_SPECIFIER_IS_EMPTY>");
+		// An ordinary root keeps its own meaning of a leading '/'.
+		test::eq(js::resolve_module("main.js", "/etc/passwd", tmem)!!, "etc/passwd");
+	};
+	ModuleLoader loader;
+	defer loader.free();
+	loader.set_root("/");
+	@pool()
+	{
+		test::eq(loader.locate("/home/me/./kit/../a.glb", tmem)!!, "/home/me/a.glb");
+		test::eq(loader.locate("kit/a.glb", tmem)!!, "/kit/a.glb");
+		test::@error(loader.locate("/../etc/passwd", tmem), js::MODULE_ESCAPES_ROOT);
+		test::eq(loader.path_of("/home/me/a.js", tmem), "/home/me/a.js");
+	};
+	loader.set_root("game");
+	@pool()
+	{
+		test::eq(loader.locate("/kit/a.glb", tmem)!!, "game/kit/a.glb");
+		test::eq(loader.path_of("main.js", tmem), "game/main.js");
+	};
+}
+
+const EmbeddedModule[1] META_PARTS = {
+	{ "app:meta.js", `globalThis.embedded = Object.keys(import.meta).join() + ' ' + import.meta.url;` },
+};
+
+fn void test_disk_root_modules() @test
+{
+	@pool()
+	{
+		String[2][*] files = {
+			{ "game/main.js", `
+				import { hp } from '../shared/hp.js';
+				import { abs } from '@ROOT@/shared/abs.js';
+				import { b } from './a/../b.js';
+				import { b as again } from 'b.js';
+				import { deep } from './a/deep.js';
+				globalThis.out = [hp, abs, b === again, deep].join();` },
+			{ "game/b.js", "globalThis.bRuns = (globalThis.bRuns ?? 0) + 1; export const b = {};" },
+			{ "game/a/deep.js", "export { hp as deep } from '../../shared/hp.js';" },
+			{ "game/escape.js", "import '../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../x.js';" },
+			{ "game/inner.js", "import 'app:meta.js';" },
+			{ "shared/hp.js", "export const hp = 10;" },
+			{ "shared/abs.js", "export const abs = 'abs';" },
+		};
+		String root = write_fixtures(&files);
+		defer (void)path::rmtree((Path)DISK_FIXTURES);
+
+		Engine* js = js::open()!!;
+		defer js.close();
+		ModuleLoader loader;
+		defer loader.free();
+		loader.set_embedded("app:", &META_PARTS);
+		loader.set_root("/");
+		loader.install(js);
+
+		test::eq(loader.read(string::tformat("%s/shared/hp.js", root))!!, "export const hp = 10;");
+		String main = loader.locate(string::tformat("%s/game/./main.js", root), tmem)!!;
+		test::eq(main, string::tformat("%s/game/main.js", root));
+		js.eval(loader.read(main)!!.tcopy(), main, MODULE)!!;
+		while (js.jobs_waiting()) js.step_job()!!;
+		test::eq(text_of(js, "out"), "10,abs,true,10");
+		// './a/../b.js' and 'b.js' are one file, so one module.
+		test::eq(text_of(js, "bRuns"), "1");
+
+		String escape = string::tformat("%s/game/escape.js", root);
+		if (try js.eval(loader.read(escape)!!.tcopy(), escape, MODULE)) assert(false, "'..' past '/' should be refused");
+		String refused = js.take_error(tmem);
+		assert(refused.contains("cannot import"), "got %s", refused);
+		// The embedded space stays closed from the disk.
+		String inner = string::tformat("%s/game/inner.js", root);
+		if (try js.eval(loader.read(inner)!!.tcopy(), inner, MODULE)) assert(false, "the embedded space should be closed");
+		refused = js.take_error(tmem);
+		assert(refused.contains("cannot import"), "got %s", refused);
+	};
+}
+
+fn void test_import_meta_on_disk() @test
+{
+	@pool()
+	{
+		String[2][*] files = {
+			{ "meta/m.js", `
+				import './other.js';
+				const meta = import.meta;
+				globalThis.meta = meta;
+				globalThis.readMeta = () => import.meta;
+				globalThis.same = import.meta === import.meta;
+				globalThis.distinct = globalThis.otherMeta !== meta;
+				globalThis.facts = [typeof import.meta, Object.getPrototypeOf(import.meta) === null,
+					Object.keys(import.meta).join()].join();
+				const { dirname, filename } = import.meta;
+				globalThis.destructured = dirname + '|' + filename;
+				Promise.resolve().then(() => { globalThis.fromCallback = import.meta === meta; });
+				async function waits() { await null; await null; return import.meta; }
+				waits().then((m) => { globalThis.fromAsync = m === meta; });
+				class K { field = import.meta; static m() { return import.meta['url']; } }
+				globalThis.fromClass = new K().field === meta && K.m() === meta.url;
+				// Extensible: in strict code, adding to a non-extensible object throws.
+				import.meta.tag = 'kept';` },
+			{ "meta/other.js", "globalThis.otherMeta = import.meta;" },
+			// Nothing but the module record holds this one's import.meta.
+			{ "meta/gc.js", "import.meta.tag = 'kept'; globalThis.readTag = () => import.meta.tag;" },
+		};
+		String root = write_fixtures(&files);
+		defer (void)path::rmtree((Path)DISK_FIXTURES);
+
+		Engine* js = js::open()!!;
+		defer js.close();
+		ModuleLoader loader;
+		defer loader.free();
+		loader.set_root("/");
+		loader.install(js);
+
+		String m = string::tformat("%s/meta/m.js", root);
+		js.eval(loader.read(m)!!.tcopy(), m, MODULE)!!;
+		String gc = string::tformat("%s/meta/gc.js", root);
+		js.eval(loader.read(gc)!!.tcopy(), gc, MODULE)!!;
+		while (js.jobs_waiting()) js.step_job()!!;
+
+		test::eq(text_of(js, "meta.url"), string::tformat("file://%s/meta/m.js", root));
+		test::eq(text_of(js, "meta.filename"), m);
+		test::eq(text_of(js, "meta.dirname"), string::tformat("%s/meta", root));
+		test::eq(text_of(js, "otherMeta.filename"), string::tformat("%s/meta/other.js", root));
+		test::eq(text_of(js, "facts"), "object,true,url,filename,dirname");
+		test::eq(text_of(js, "destructured"), string::tformat("%s/meta|%s", root, m));
+		test::eq(text_of(js, "[same, distinct, readMeta() === meta, fromCallback, fromAsync, fromClass, meta.tag].join()"), "true,true,true,true,true,true,kept");
+		// The record keeps import.meta alive with no other reference to it.
+		js.collect();
+		js.eval("for (let i = 0; i < 5000; i++) ({ i, s: 'junk' + i })")!!;
+		js.collect();
+		test::eq(text_of(js, "readTag()"), "kept");
+	};
+}
+
+<*
+ A host's own file hook: "top" is a file at the root of the disk, "odd" one whose path needs
+ percent-encoding, and anything else is not a file.
+*>
+fn int fake_file(ZString name, char* out, usz out_size, void* opaque)
+{
+	String path;
+	switch (name.str_view())
+	{
+		case "top": path = "/top.js";
+		case "odd": path = "/a b/ü#?.js";
+		default: return -1;
+	}
+	mem::copy(out, path.ptr, path.len);
+	out[path.len] = 0;
+	return 0;
+}
+
+fn void test_import_meta_without_a_file() @test
+{
+	Engine* js = js::open()!!;
+	defer js.close();
+	// No hooks at all: the url is the name the module was evaluated as.
+	js.eval("globalThis.plain = Object.keys(import.meta).join() + ' ' + import.meta.url;", "three:api.js", MODULE)!!;
+	test::eq(text_of(js, "plain"), "url three:api.js");
+	if (try js.eval("import.meta", "script.js")) assert(false, "import.meta in a script is a SyntaxError");
+	String refused = js.take_error(tmem);
+	assert(refused.starts_with("SyntaxError"), "got %s", refused);
+
+	ModuleHooks hooks = { .file = &fake_file };
+	js.on_modules(&hooks);
+	js.eval("globalThis.top = [import.meta.url, import.meta.filename, import.meta.dirname].join();", "top", MODULE)!!;
+	test::eq(text_of(js, "top"), "file:///top.js,/top.js,/");
+	js.eval("globalThis.odd = [import.meta.url, import.meta.dirname].join();", "odd", MODULE)!!;
+	test::eq(text_of(js, "odd"), "file:///a%20b/%C3%BC%23%3F.js,/a b");
+	js.eval("globalThis.notFile = Object.keys(import.meta).join() + ' ' + import.meta.url;", "virtual:x", MODULE)!!;
+	test::eq(text_of(js, "notFile"), "url virtual:x");
+	js.on_modules(null);
+
+	// The loader's embedded modules are not files.
+	ModuleLoader loader;
+	defer loader.free();
+	loader.set_embedded("app:", &META_PARTS);
+	loader.set_root("/");
+	loader.install(js);
+	js.eval((String)META_PARTS[0].source, "app:meta.js", MODULE)!!;
+	test::eq(text_of(js, "embedded"), "url app:meta.js");
+}
+
+fn void test_import_meta_under_a_relative_root() @test
+{
+	@pool()
+	{
+		String[2][*] files = {
+			{ "rel/main.js", "import './sub/x.js'; import 'plugin:p.js'; globalThis.mainFile = import.meta.filename;" },
+			{ "rel/sub/x.js", "globalThis.subFile = import.meta.filename;" },
+			{ "plug/p.js", "globalThis.plugFile = import.meta.filename;" },
+		};
+		String root = write_fixtures(&files);
+		defer (void)path::rmtree((Path)DISK_FIXTURES);
+
+		Engine* js = js::open()!!;
+		defer js.close();
+		ModuleLoader loader;
+		defer loader.free();
+		loader.set_root(string::tformat("./%s/rel", DISK_FIXTURES));
+		loader.set_scheme("plugin:", string::tformat("%s/plug", DISK_FIXTURES));
+		loader.install(js);
+		js.eval(loader.read("main.js")!!.tcopy(), "main.js", MODULE)!!;
+		// Absolute, with the './' of the root gone.
+		test::eq(text_of(js, "mainFile"), string::tformat("%s/rel/main.js", root));
+		test::eq(text_of(js, "subFile"), string::tformat("%s/rel/sub/x.js", root));
+		test::eq(text_of(js, "plugFile"), string::tformat("%s/plug/p.js", root));
+	};
 }
 
 fn void test_memory_limit() @test

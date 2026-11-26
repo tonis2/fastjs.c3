@@ -1,5 +1,5 @@
 module fastjs::rt;
-import std::collections::list;
+import std::collections::list, std::core::dstring;
 
 // ES modules. A module compiles to an async function whose top-level bindings (imports included)
 // are all captures. Linking gives every module a box per binding: its own declarations get fresh
@@ -69,6 +69,8 @@ struct ModuleRecord
 	Value namespace;
 	// The evaluation's promise.
 	Value promise;
+	// import.meta, made on first use (`Vm.import_meta`); undefined until then.
+	Value meta;
 	ModuleState state;
 }
 
@@ -76,9 +78,13 @@ struct ModuleRecord
  Resolve and load hooks, the same shape quickjs.c3's are: the host decides what an import means.
  normalize writes the resolved name into out (NUL-terminated) and returns 0, or refuses.
  load returns the module's bytes (borrowed until the next call) or null.
+ file writes the absolute path of the file behind a resolved name into out (NUL-terminated) and
+ returns 0, or returns -1 when the module is not a file, such as one built into the binary. It
+ is optional, and asked once per module, the first time its code reads import.meta.
 *>
 alias ModuleNormalizeFn = fn int(ZString base, ZString name, char* out, usz out_size, void* opaque);
 alias ModuleLoadFn = fn char*(ZString name, usz* len_out, void* opaque);
+alias ModuleFileFn = fn int(ZString name, char* out, usz out_size, void* opaque);
 
 <*
  What `import()` runs: a promise for the module `specifier` names, resolved against `base` (the
@@ -93,7 +99,12 @@ struct ModuleHooks
 	ModuleNormalizeFn normalize;
 	ModuleLoadFn load;
 	void* opaque;
+	// Null: no module is a file, and import.meta has only a url, the module's name.
+	ModuleFileFn file;
 }
+
+// The longest path a ModuleFileFn may answer with, NUL included.
+const usz MAX_MODULE_FILENAME = 4096;
 
 fn void ModuleRecord.free(&self)
 {
@@ -307,6 +318,76 @@ fn Value? native_namespace_get(Vm* vm, Value this_value, Value[] args, JsFunctio
 	Value v = ((Box*)callee.native_data.as_pointer()).value;
 	if (v == UNINITIALIZED) return vm.throw_error(REFERENCE_ERROR, "Cannot access a module binding before initialization")~;
 	return v;
+}
+
+<*
+ `import.meta` for m: made the first time m's code reads it, the same object after. Its `url` is
+ m's name, unless the host's `file` hook places m on disk: then it is the file's `file://` URL,
+ with `filename` and `dirname` beside it, the names Node, Deno and Bun use.
+
+ @param [&inout] m : "The module whose code reads it"
+ @return? THROWN
+*>
+fn Value? Vm.import_meta(&self, ModuleRecord* m)
+{
+	if (m.meta.is_object()) return m.meta;
+	JsObject* meta = self.heap.new_object(null) ?? self.oom()~!;
+	// On the record at once, which is a root; a failure below leaves it to be made again.
+	m.meta = object_value(meta);
+	defer (catch err) m.meta = UNDEFINED;
+	ModuleHooks* hooks = self.module_hooks;
+	char[MAX_MODULE_FILENAME] path;
+	@pool()
+	{
+		if (!hooks || !hooks.file || hooks.file(m.name.zstr_tcopy(), &path, path.len, hooks.opaque) != 0)
+		{
+			self.put_meta(meta, "url", m.name)!;
+			return m.meta;
+		}
+		path[^1] = 0;
+		String filename = ((ZString)&path).str_view();
+		self.put_meta(meta, "url", file_url(filename))!;
+		self.put_meta(meta, "filename", filename)!;
+		self.put_meta(meta, "dirname", parent_directory(filename))!;
+	};
+	return m.meta;
+}
+
+fn void? Vm.put_meta(&self, JsObject* meta, String key, String text)
+{
+	Value name = self.atom_value(key) ?? self.oom()~!;
+	meta.add(&self.heap, name, self.str_value(text)!) ?? self.oom()~!;
+}
+
+<*
+ `file://` and the path, with every byte but '/' and RFC 3986's unreserved characters
+ percent-encoded, as Node's url.pathToFileURL does. In temp memory.
+*>
+fn String file_url(String path) @local
+{
+	DString url;
+	url.tinit();
+	url.append("file://");
+	foreach (c : path)
+	{
+		if (c.is_alnum() || c == '/' || c == '-' || c == '.' || c == '_' || c == '~')
+		{
+			url.append_char(c);
+			continue;
+		}
+		url.appendf("%%%02X", c);
+	}
+	return url.str_view();
+}
+
+<*
+ The folder a path is in, without a trailing slash: "/" for a file at the root of the disk.
+*>
+fn String parent_directory(String path) @local
+{
+	sz? slash = path.rindex_of_char('/');
+	if (catch slash) return ".";
+	return slash == 0 ? "/" : path[:slash];
 }
 
 <*

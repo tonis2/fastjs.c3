@@ -180,6 +180,15 @@ loader.install(js);
 Value promise = js.eval(source, "main.js", MODULE)!;
 ```
 
+`set_root("/")` makes the whole disk the root, for running modules from anywhere as Node
+does: names are then absolute paths (`/home/me/game/main.js`), imports resolve against the
+importer, `..` and absolute imports work, and `..` past `/` is still refused. Evaluate the
+entry under its absolute name (`loader.locate(path, tmem)` normalizes one).
+
+A module's `import.meta` has a `url`, and for a module read from disk `filename` (the absolute
+path) and `dirname` (its folder), the names Node, Deno and Bun use. A host with its own hooks
+says which file a module is with `ModuleHooks.file`; without one, `url` is the module's name.
+
 It can also serve modules from the binary: `loader.set_embedded("app:", table)` with
 a table of `EmbeddedModule { name, source }` (`$embed` the files). That namespace is
 closed: only modules already inside it can import from it, so evaluate your entry as

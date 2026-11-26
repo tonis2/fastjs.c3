@@ -282,8 +282,9 @@ fn Node*? Parser.parse_statement(&self, bool top_level = false)
 		case KW_SWITCH:
 			return self.parse_switch();
 		case KW_IMPORT:
-			// import(...) is an expression, allowed anywhere and in scripts too.
-			if (self.peek()!.kind == LPAREN) break;
+			// import(...) and import.meta are expressions; import() is allowed in scripts too.
+			TokenKind next = self.peek()!.kind;
+			if (next == LPAREN || next == DOT) break;
 			if (!top_level || !self.is_module) return self.fail("'import' is only allowed at the top level of a module")~;
 			return self.parse_import();
 		case KW_EXPORT:
@@ -316,14 +317,21 @@ fn Node*? Parser.parse_statement(&self, bool top_level = false)
 }
 
 <*
- `import(specifier)`: a promise for the module's namespace. One argument; the options
- argument some engines take is refused rather than ignored.
+ `import(specifier)`, a promise for the module's namespace, or `import.meta`. import() takes
+ one argument; the options argument some engines take is refused rather than ignored.
+ import.meta in a script is an early error, as the spec has it.
 *>
-fn Node*? Parser.parse_import_call(&self)
+fn Node*? Parser.parse_import_expr(&self)
 {
 	Token t = self.tok;
 	self.advance()!;
-	if (self.tok.kind == DOT) return self.fail("import.meta is not supported")~;
+	if (self.tok.kind == DOT)
+	{
+		self.advance()!;
+		self.expect_word("meta")!;
+		if (!self.is_module) return self.fail_at(&t, "'import.meta' is only allowed in a module")~;
+		return self.node(IMPORT_META, &t);
+	}
 	if (self.tok.kind != LPAREN) return self.fail("'import' is only allowed at the top level of a module")~;
 	self.advance()!;
 	Node* n = self.node(IMPORT_CALL, &t);
@@ -552,7 +560,6 @@ fn Node*? Parser.parse_import(&self)
 {
 	Token t = self.tok;
 	self.advance()!;
-	if (self.tok.kind == DOT) return self.fail("import.meta is not supported")~;
 	Node* n = self.node(IMPORT, &t);
 	if (self.tok.kind == STRING)
 	{
@@ -1615,7 +1622,7 @@ fn Node*? Parser.parse_primary(&self)
 	switch (t.kind)
 	{
 		case KW_IMPORT:
-			return self.parse_import_call();
+			return self.parse_import_expr();
 		case NUMBER:
 			self.advance()!;
 			Node* n = self.node(NUMBER, &t);

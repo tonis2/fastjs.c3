@@ -39,6 +39,7 @@ enum NodeKind : char (String text)
 	YIELD { "yield" },                 // a (optional); flags.delegate
 	AWAIT { "await" },                 // a
 	IMPORT_CALL { "import()" },        // a: the specifier
+	IMPORT_META { "import.meta" },     // module code only
 
 	// Patterns, produced from declarations, parameters, or a converted literal.
 	ARRAY_PATTERN { "array pattern" },   // list: patterns, ASSIGN_PATTERN, REST or HOLE

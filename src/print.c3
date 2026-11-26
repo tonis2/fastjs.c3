@@ -602,6 +602,7 @@ fn void Printer.expr(&self, Node* n)
 		case TRUE: self.put("true");
 		case FALSE: self.put("false");
 		case NEW_TARGET: self.put("new.target");
+		case IMPORT_META: self.put("import.meta");
 		case ARRAY:
 			self.elements(n.list, false);
 		case OBJECT:

@@ -35,6 +35,26 @@
  could explain. The boundary this enforces is against a *script* reaching out,
  which is the one that can be written by accident.
 
+ ## The whole disk as a root
+
+ `set_root("/")` is for a host that runs modules from wherever they are on disk,
+ as Node and a browser do. Specifiers are then absolute paths with the leading
+ '/' kept, `/home/me/game/main.js`, and `resolve_disk_module` makes them by the
+ same rules: an import resolves against the importer's directory (a bare
+ `lib/z.js` too), a leading '/' is the root of the disk, `.`, `..` and doubled
+ slashes are applied lexically, and `..` past '/' is refused. Two spellings of
+ one file come out as one string, so the module is instantiated once; a symlink
+ still counts as a different file. The host names its entry modules the same
+ way, absolute and normalized (`locate` does that), or their own imports of
+ each other would load second copies. The embedded and scheme namespaces work
+ exactly as they do under any other root.
+
+ ## import.meta
+
+ The loader also answers the engine's `file` hook: a disk or scheme module is
+ the file `read` opens, absolute, and an embedded module is no file. That gives
+ a module's `import.meta` its `filename` and `dirname`, and a `file://` url.
+
  ## The embedded namespace
 
  A host may carry modules in the binary itself — an API prelude, a standard
@@ -53,6 +73,7 @@ module fastjs::js;
 
 import std::io;
 import std::io::file;
+import std::io::path;
 
 excuse
 	MODULE_SPECIFIER_IS_EMPTY,
@@ -98,6 +119,27 @@ const usz MAX_MODULE_BYTES = 4 * 1024 * 1024;
  @return? MODULE_PATH_TOO_DEEP : `More than MAX_MODULE_PARTS components.`
 *>
 fn String? resolve_module(String base, String name, Allocator allocator)
+	=> resolve_path(base, name, "", allocator);
+
+<*
+ Resolve `name` against `base` when the root is the whole disk: `resolve_module` with the
+ leading '/' kept, so `resolve_disk_module("/home/me/game/main.js", "../shared/hp.js")` is
+ `/home/me/shared/hp.js`.
+
+ @param base : `The importer's absolute path. A relative one is taken from '/'.`
+ @param name : `The specifier as written. A leading '/' is the root of the disk.`
+ @return `Absolute, '/'-separated, allocated in the caller's allocator.`
+ @return? MODULE_SPECIFIER_IS_EMPTY : `An import of "", or of "/" itself.`
+ @return? MODULE_ESCAPES_ROOT : `'..' past '/'.`
+ @return? MODULE_PATH_TOO_DEEP : `More than MAX_MODULE_PARTS components.`
+*>
+fn String? resolve_disk_module(String base, String name, Allocator allocator)
+	=> resolve_path(base, name, "/", allocator);
+
+<*
+ The walk both resolvers share; `lead` goes in front of the answer.
+*>
+fn String? resolve_path(String base, String name, String lead, Allocator allocator) @local
 {
 	if (name.len == 0) return MODULE_SPECIFIER_IS_EMPTY~;
 
@@ -121,17 +163,20 @@ fn String? resolve_module(String base, String name, Allocator allocator)
 	push_parts(name, &parts, &count)!;
 	if (count == 0) return MODULE_SPECIFIER_IS_EMPTY~;
 
-	usz length = count - 1; // the separators
+	usz length = lead.len + count - 1; // the separators
 	for (usz i = 0; i < count; i++) length += parts[i].len;
 
-	DString joined;
-	joined.init(allocator, (sz)(length + 1));
+	char[] joined = alloc::alloc_array(allocator, char, (sz)(length + 1));
+	joined[:lead.len] = lead[..];
+	usz at = lead.len;
 	for (usz i = 0; i < count; i++)
 	{
-		if (i > 0) joined.append_char('/');
-		joined.append_string(parts[i]);
+		if (i > 0) joined[at++] = '/';
+		joined[at:parts[i].len] = parts[i][..];
+		at += parts[i].len;
 	}
-	return joined.copy_str(allocator);
+	joined[length] = 0;
+	return (String)joined[:length];
 }
 
 <*
@@ -205,7 +250,7 @@ struct EmbeddedModule
 
 <*
  The ordinary loader: a directory root, an optional embedded namespace, and the
- pair of hooks wired to both.
+ hooks wired to both.
 
  **Addressed by the engine once installed, so it must not move** for as long as
  the context is open — a field on something the host already keeps still, not a
@@ -224,7 +269,8 @@ struct EmbeddedModule
 struct ModuleLoader
 {
 	ModuleHooks hooks;
-	// The directory imports resolve under. Empty means no disk imports at all.
+	// The directory imports resolve under. Empty means no disk imports at all;
+	// "/" means the whole disk, where specifiers are absolute paths.
 	String root;
 	// The embedded namespace, both borrowed: a prefix that is a literal and a
 	// table whose sources are `$embed`s live exactly as long as the binary.
@@ -247,6 +293,7 @@ fn void ModuleLoader.install(&self, Engine* js)
 	self.hooks = {
 		.normalize = &loader_normalize,
 		.load = &loader_load,
+		.file = &loader_file,
 		.opaque = self,
 	};
 	js.on_modules(&self.hooks);
@@ -255,7 +302,7 @@ fn void ModuleLoader.install(&self, Engine* js)
 <*
  Point disk imports at a directory, and let modules resolve.
 
- @param root : `The scripts' directory. Copied.`
+ @param root : `The scripts' directory, or "/" for the whole disk. Copied.`
 *>
 fn void ModuleLoader.set_root(&self, String root)
 {
@@ -371,8 +418,34 @@ fn String? ModuleLoader.locate(&self, String path, Allocator allocator, bool sch
 	}
 
 	if (self.root.len == 0) return path.copy(allocator);
+	if (self.is_whole_disk()) return resolve_disk_module("", path, allocator);
 	String specifier = resolve_module("", path, allocator)!;
 	return string::format(allocator, "%s/%s", self.root, specifier);
+}
+
+<*
+ Whether `set_root("/")` made the whole disk the root, where specifiers are absolute paths.
+*>
+fn bool ModuleLoader.is_whole_disk(&self) => self.root == "/";
+
+<*
+ The file a disk or scheme specifier names, as `read` opens it: under the whole disk the
+ specifier itself, else joined to the root it belongs to.
+
+ @param specifier : `A resolved specifier outside the embedded namespace.`
+ @return `The path, allocated in the caller's allocator.`
+*>
+fn String ModuleLoader.path_of(&self, String specifier, Allocator allocator)
+{
+	// A specifier carrying the scheme names a file under the *other* root, and the prefix
+	// comes off before it is joined — see `set_scheme`.
+	bool schemed = self.scheme.len > 0 && specifier.starts_with(self.scheme);
+	String base = schemed ? self.scheme_root : self.root;
+	String named = schemed ? specifier[self.scheme.len..] : specifier;
+	if (base.len == 0) return named.copy(allocator);
+	// Joined to "/", a whole-disk specifier would start "//home/...".
+	if (base == "/") return named.starts_with("/") ? named.copy(allocator) : string::format(allocator, "/%s", named);
+	return string::format(allocator, "%s/%s", base, named);
 }
 
 <*
@@ -390,15 +463,7 @@ fn String? ModuleLoader.read(&self, String specifier)
 {
 	@pool()
 	{
-		// A specifier carrying the scheme names a file under the *other* root, and
-		// the prefix comes off before it is joined — see `set_scheme`.
-		bool schemed = self.scheme.len > 0 && specifier.starts_with(self.scheme);
-		String base = schemed ? self.scheme_root : self.root;
-		String named = schemed ? specifier[self.scheme.len..] : specifier;
-
-		String path = base.len > 0
-			? string::tformat("%s/%s", base, named)
-			: named;
+		String path = self.path_of(specifier, tmem);
 		if (!file::is_file(path)) return MODULE_IS_NOT_A_FILE~;
 
 		char[]? bytes = file::load(mem, path);
@@ -456,6 +521,8 @@ fn int loader_normalize(ZString base, ZString name, char* out, usz out_size, voi
 				resolved = resolve_embedded(self.scheme, self.scheme, name_str, tmem);
 			case self.root.len == 0:
 				return -1;
+			case self.is_whole_disk():
+				resolved = resolve_disk_module(base_str, name_str, tmem);
 			default:
 				resolved = resolve_module(base_str, name_str, tmem);
 		}
@@ -491,4 +558,38 @@ fn char* loader_load(ZString name, usz* len_out, void* opaque) @local
 
 	*len_out = source.len;
 	return (char*)source.ptr;
+}
+
+<*
+ The engine asking which file a module is, for its `import.meta`. `ModuleFileFn`.
+
+ An embedded module is bytes in the binary and no file. Any other module the loader resolves is
+ the file `read` opens, made absolute against the working directory when its root is relative,
+ with `.` and `..` applied. With no root there are no disk modules, so an entry module the host
+ named is not taken for one.
+*>
+fn int loader_file(ZString name, char* out, usz out_size, void* opaque) @local
+{
+	ModuleLoader* self = (ModuleLoader*)opaque;
+	String specifier = name.str_view();
+	if (self.prefix.len > 0 && specifier.starts_with(self.prefix)) return -1;
+	bool schemed = self.scheme.len > 0 && specifier.starts_with(self.scheme);
+	if (!schemed && self.root.len == 0) return -1;
+
+	@pool()
+	{
+		String file = self.path_of(specifier, tmem);
+		if (!file.starts_with("/"))
+		{
+			Path? cwd = path::tcwd();
+			if (catch cwd) return -1;
+			file = string::tformat("%s/%s", (String)cwd, file);
+		}
+		// Too deep to clean up is still the right file, only spelled longer.
+		file = resolve_disk_module("", file, tmem) ?? file;
+		if (file.len + 1 > out_size) return -1;
+		mem::copy(out, file.ptr, file.len);
+		out[file.len] = 0;
+		return 0;
+	};
 }

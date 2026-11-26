@@ -246,6 +246,7 @@ fn void Vm.mark_roots(&self, MarkStack* stack)
 		foreach (e : m.exports) mark_ptr(stack, e.box);
 		mark_value(stack, m.namespace);
 		mark_value(stack, m.promise);
+		mark_value(stack, m.meta);
 	}
 	mark_value(stack, self.exception);
 	mark_ptr(stack, self.global);

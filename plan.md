@@ -559,6 +559,9 @@ the scanned range when the callee returned. The GC then set mark bits in freed m
 - [x] Loading:
   - Through `ModuleHooks` (normalize, load), the same shape as quickjs.c3's.
   - Without a normalize hook, a specifier is a path relative to the importer.
+  - `import.meta`: one null-prototype object per record, made on first use by `IMPORTMETA`
+    (each proto points at its record). `url`, plus `filename`/`dirname` when the optional
+    `file` hook places the module on disk. A SyntaxError in scripts.
   - Hook failures give "cannot import 'x' from 'y'"; a missing export gives V8's "does not
     provide an export named".
 - [x] `fjs file.mjs` / `fjs --module file.js`. `test/js/modules.mjs` (with `test/js/mod/`) matches

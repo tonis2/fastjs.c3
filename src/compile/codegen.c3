@@ -88,6 +88,8 @@ struct Codegen
 	String source_name;
 	// The source being compiled, owned by the Script or module record, which functions slice.
 	String source_text;
+	// The record of the module being compiled, which every function in it points back at; null for a script.
+	ModuleRecord* module_record;
 	// Set while compiling a class's constructor, so it knows whether instance fields exist.
 	bool pending_class_fields;
 	String error;
@@ -587,6 +589,7 @@ fn FunctionProto* Codegen.end_function(&self, FuncState* fs, Node* node, String 
 	// A module function's captures are its module's boxes, wired up when it is linked.
 	FunctionProto* p = new_proto(fs, name, parent ? fs.info.captures.len() : 0);
 	p.source_name = self.source_name;
+	p.module_record = self.module_record;
 	p.nparams = nparams;
 	foreach (param : node.list)
 	{
@@ -1116,6 +1119,8 @@ fn void? Codegen.expr(&self, Node* e, uint dest)
 			self.emit_abc(LOADFALSE, dest);
 		case NEW_TARGET:
 			self.emit_abc(NEWTARGET, dest);
+		case IMPORT_META:
+			self.emit_abc(IMPORTMETA, dest);
 		case ARRAY:
 			self.emit_abc(NEWARR, dest, e.list.len > 255 ? 255 : (uint)e.list.len);
 			foreach (el : e.list)

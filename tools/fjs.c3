@@ -3,7 +3,7 @@
 // GC torture:     fjs --gc-stress file.js   (collects at every safe point)
 // Modules:       fjs file.mjs, or fjs --module file.js   (imports resolve relative to the importer)
 module fjs;
-import std::io, std::os::env, std::core::dstring, fastjs::rt, fastjs::compile;
+import std::io, std::io::path, std::os::env, std::core::dstring, fastjs::rt, fastjs::compile;
 
 char[] module_buffer;
 
@@ -15,6 +15,23 @@ fn char* load_from_disk(ZString name, usz* len, void* opaque)
 	module_buffer = data;
 	*len = data.len;
 	return data.ptr;
+}
+
+<*
+ Which file a module is, for its import.meta: a module's name is its path from the working
+ directory, or an absolute one.
+*>
+fn int file_on_disk(ZString name, char* out, usz out_size, void* opaque)
+{
+	@pool()
+	{
+		Path? file = name.str_view().to_absolute_path(tmem);
+		if (catch file) return -1;
+		if (file.len + 1 > out_size) return -1;
+		mem::copy(out, file.ptr, file.len);
+		out[file.len] = 0;
+		return 0;
+	};
 }
 
 fn int main(String[] args)
@@ -57,7 +74,7 @@ fn int main(String[] args)
 	}
 	// Modules load from disk, relative to the importer: for a module's imports, and for
 	// import() in a script as much as in a module.
-	ModuleHooks hooks = { .load = &load_from_disk };
+	ModuleHooks hooks = { .load = &load_from_disk, .file = &file_on_disk };
 	vm.module_hooks = &hooks;
 	foreach (path : files)
 	{
