@@ -77,11 +77,13 @@ fn int JsMap.find(&self, Value key, uint hash)
 	return -1;
 }
 
+fn bool can_be_held_weakly(Value v) @inline => v.is_object() || v.is_symbol();
+
 fn void JsMap.rebuild_index(&self, uint cap)
 {
 	free(self.index);
 	self.index = mem::new_array(uint, cap).ptr;
-	account((sz)(cap - self.index_cap) * uint::size);
+	account(((sz)cap - (sz)self.index_cap) * (sz)uint::size);
 	self.index_cap = cap;
 	for (uint e = 0; e < self.used; e++)
 	{
@@ -90,6 +92,78 @@ fn void JsMap.rebuild_index(&self, uint cap)
 		while (self.index[i]) i = (i + 1) & (cap - 1);
 		self.index[i] = e + 1;
 	}
+}
+
+fn void JsMap.rehash_in_place(&self)
+{
+	if (!self.index) return;
+	mem::clear(self.index, (sz)self.index_cap * uint::size);
+	uint mask = self.index_cap - 1;
+	for (uint e = 0; e < self.used; e++)
+	{
+		if (self.entries[e].key == EMPTY) continue;
+		uint i = self.entries[e].hash & mask;
+		while (self.index[i]) i = (i + 1) & mask;
+		self.index[i] = e + 1;
+	}
+}
+
+fn void JsMap.compact_weak(&self)
+{
+	uint write = 0;
+	for (uint i = 0; i < self.used; i++)
+	{
+		if (self.entries[i].key == EMPTY) continue;
+		if (write != i) self.entries[write] = self.entries[i];
+		write++;
+	}
+	self.used = write;
+	self.live = write;
+	self.rehash_in_place();
+}
+
+<*
+ Drop weak entries whose keys were not marked by the collector, shrinking the backing tables
+ when mostly empty. Returns the net change in externally accounted bytes.
+*>
+fn sz JsMap.prune_weak(&self)
+{
+	uint write = 0;
+	for (uint i = 0; i < self.used; i++)
+	{
+		Value k = self.entries[i].key;
+		if (k == EMPTY || !((GcHeader*)k.as_pointer()).marked) continue;
+		if (write != i) self.entries[write] = self.entries[i];
+		write++;
+	}
+	if (write == self.used) return 0;
+	self.used = write;
+	self.live = write;
+	sz old_extra = (sz)self.cap * (sz)MapEntry::size + (sz)self.index_cap * (sz)uint::size;
+	if (write == 0)
+	{
+		free(self.entries);
+		free(self.index);
+		self.entries = null;
+		self.index = null;
+		self.cap = 0;
+		self.index_cap = 0;
+		account(-old_extra);
+		return -old_extra;
+	}
+	if (self.cap > 16 && write * 4 < self.cap)
+	{
+		uint new_cap = 8;
+		while (new_cap < write * 2) new_cap *= 2;
+		self.entries = (MapEntry*)mem::realloc(self.entries, (sz)new_cap * MapEntry::size);
+		account(((sz)new_cap - (sz)self.cap) * (sz)MapEntry::size);
+		self.cap = new_cap;
+		self.rebuild_index(new_cap * 2);
+		sz new_extra = (sz)self.cap * (sz)MapEntry::size + (sz)self.index_cap * (sz)uint::size;
+		return new_extra - old_extra;
+	}
+	self.rehash_in_place();
+	return 0;
 }
 
 fn void JsMap.put(&self, Value key, Value value)
@@ -105,10 +179,17 @@ fn void JsMap.put(&self, Value key, Value value)
 	}
 	if (self.used == self.cap)
 	{
-		uint cap = self.cap ? self.cap * 2 : 8;
-		self.entries = (MapEntry*)mem::realloc(self.entries, (sz)cap * MapEntry::size);
-		account((sz)(cap - self.cap) * MapEntry::size);
-		self.cap = cap;
+		if (self.object.kind == WEAK_MAP && self.cap > 0 && self.live * 2 < self.cap)
+		{
+			self.compact_weak();
+		}
+		else
+		{
+			uint cap = self.cap ? self.cap * 2 : 8;
+			self.entries = (MapEntry*)mem::realloc(self.entries, (sz)cap * MapEntry::size);
+			account(((sz)cap - (sz)self.cap) * (sz)MapEntry::size);
+			self.cap = cap;
+		}
 	}
 	self.entries[self.used++] = { key, value, hash };
 	self.live++;
@@ -266,12 +347,134 @@ fn Value? native_map_iter(Vm* vm, Value this_value, Value[] args, JsFunction* ca
 	return vm.new_iterator(this_value, (IterKind)callee.magic);
 }
 
+fn JsMap*? Vm.this_weak(&self, Value v, bool is_set, String method)
+{
+	if (v.is_object() && v.as_object().kind == WEAK_MAP && ((JsMap*)v.as_object()).is_set == is_set) return (JsMap*)v.as_object();
+	return self.throw_error(TYPE_ERROR, "Method %s.prototype.%s called on incompatible receiver %s", is_set ? "WeakSet" : "WeakMap", method, self.describe(v))~;
+}
+
+fn Value? Vm.construct_weak(&self, Value[] args, bool is_set)
+{
+	JsMap* m = (JsMap*)self.heap.new_object(is_set ? self.weak_set_proto : self.weak_map_proto, WEAK_MAP, JsMap::size) ?? self.oom()~!;
+	m.is_set = is_set;
+	Value init = arg(args, 0);
+	if (init.is_nullish()) return object_value(m);
+	self.roots.push(object_value(m));
+	defer (void)self.roots.pop();
+	Value[2] state;
+	self.get_iterator(init, &state)!;
+	self.roots.push(state[0]);
+	self.roots.push(state[1]);
+	defer
+	{
+		(void)self.roots.pop();
+		(void)self.roots.pop();
+	}
+	Value item;
+	while (self.iter_next(&state, &item)!)
+	{
+		if (is_set)
+		{
+			if (!can_be_held_weakly(item)) return self.throw_error(TYPE_ERROR, "Invalid value used in weak set")~;
+			m.put(item, UNDEFINED);
+			continue;
+		}
+		if (!item.is_object()) return self.throw_error(TYPE_ERROR, "Iterator value %s is not an entry object", self.describe(item))~;
+		Value key = self.get(item, integer(0))!;
+		if (!can_be_held_weakly(key)) return self.throw_error(TYPE_ERROR, "Invalid value used as weak map key")~;
+		m.put(key, self.get(item, integer(1))!);
+	}
+	return object_value(m);
+}
+
+fn Value? native_weak_map(Vm* vm, Value this_value, Value[] args, JsFunction* callee)
+{
+	if (this_value != EMPTY) return vm.throw_error(TYPE_ERROR, "Constructor WeakMap requires 'new'")~;
+	return vm.construct_weak(args, false);
+}
+
+fn Value? native_weak_set(Vm* vm, Value this_value, Value[] args, JsFunction* callee)
+{
+	if (this_value != EMPTY) return vm.throw_error(TYPE_ERROR, "Constructor WeakSet requires 'new'")~;
+	return vm.construct_weak(args, true);
+}
+
+fn Value? native_weak_map_get(Vm* vm, Value this_value, Value[] args, JsFunction* callee)
+{
+	JsMap* m = vm.this_weak(this_value, false, "get")!;
+	Value key = arg(args, 0);
+	if (!can_be_held_weakly(key)) return UNDEFINED;
+	int found = m.find(key, key_hash32(key));
+	return found < 0 ? UNDEFINED : m.entries[found].value;
+}
+
+fn Value? native_weak_map_set(Vm* vm, Value this_value, Value[] args, JsFunction* callee)
+{
+	JsMap* m = vm.this_weak(this_value, false, "set")!;
+	Value key = arg(args, 0);
+	if (!can_be_held_weakly(key)) return vm.throw_error(TYPE_ERROR, "Invalid value used as weak map key")~;
+	m.put(key, arg(args, 1));
+	return this_value;
+}
+
+fn Value? native_weak_map_has(Vm* vm, Value this_value, Value[] args, JsFunction* callee)
+{
+	JsMap* m = vm.this_weak(this_value, false, "has")!;
+	Value key = arg(args, 0);
+	if (!can_be_held_weakly(key)) return FALSE;
+	return boolean(m.find(key, key_hash32(key)) >= 0);
+}
+
+fn Value? native_weak_map_delete(Vm* vm, Value this_value, Value[] args, JsFunction* callee)
+{
+	JsMap* m = vm.this_weak(this_value, false, "delete")!;
+	Value key = arg(args, 0);
+	if (!can_be_held_weakly(key)) return FALSE;
+	return boolean(m.remove(key));
+}
+
+fn Value? native_weak_set_add(Vm* vm, Value this_value, Value[] args, JsFunction* callee)
+{
+	JsMap* m = vm.this_weak(this_value, true, "add")!;
+	Value key = arg(args, 0);
+	if (!can_be_held_weakly(key)) return vm.throw_error(TYPE_ERROR, "Invalid value used in weak set")~;
+	m.put(key, UNDEFINED);
+	return this_value;
+}
+
+fn Value? native_weak_set_has(Vm* vm, Value this_value, Value[] args, JsFunction* callee)
+{
+	JsMap* m = vm.this_weak(this_value, true, "has")!;
+	Value key = arg(args, 0);
+	if (!can_be_held_weakly(key)) return FALSE;
+	return boolean(m.find(key, key_hash32(key)) >= 0);
+}
+
+fn Value? native_weak_set_delete(Vm* vm, Value this_value, Value[] args, JsFunction* callee)
+{
+	JsMap* m = vm.this_weak(this_value, true, "delete")!;
+	Value key = arg(args, 0);
+	if (!can_be_held_weakly(key)) return FALSE;
+	return boolean(m.remove(key));
+}
+
 fn void? Vm.init_collections(&self)
 {
 	self.map_proto = self.heap.new_object(self.object_proto)!;
 	self.set_proto = self.heap.new_object(self.object_proto)!;
+	self.weak_map_proto = self.heap.new_object(self.object_proto)!;
+	self.weak_set_proto = self.heap.new_object(self.object_proto)!;
 	self.define_constructor("Map", &native_map, 0, self.map_proto)!;
 	self.define_constructor("Set", &native_set, 0, self.set_proto)!;
+	self.define_constructor("WeakMap", &native_weak_map, 0, self.weak_map_proto)!;
+	self.define_constructor("WeakSet", &native_weak_set, 0, self.weak_set_proto)!;
+	self.define_native(self.weak_map_proto, "get", &native_weak_map_get, 1)!;
+	self.define_native(self.weak_map_proto, "set", &native_weak_map_set, 2)!;
+	self.define_native(self.weak_map_proto, "has", &native_weak_map_has, 1)!;
+	self.define_native(self.weak_map_proto, "delete", &native_weak_map_delete, 1)!;
+	self.define_native(self.weak_set_proto, "add", &native_weak_set_add, 1)!;
+	self.define_native(self.weak_set_proto, "has", &native_weak_set_has, 1)!;
+	self.define_native(self.weak_set_proto, "delete", &native_weak_set_delete, 1)!;
 	foreach (proto : (JsObject*[2]){ self.map_proto, self.set_proto })
 	{
 		bool is_set = proto == self.set_proto;

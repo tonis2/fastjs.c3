@@ -142,6 +142,8 @@ struct Vm
 	JsObject* iterator_proto;
 	JsObject* map_proto;
 	JsObject* set_proto;
+	JsObject* weak_map_proto;
+	JsObject* weak_set_proto;
 	JsObject* array_buffer_proto;
 	JsObject* regexp_proto;
 	JsObject*[TypedKind::len] typed_protos;

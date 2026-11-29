@@ -1,0 +1,31 @@
+true [object WeakMap] WeakMap { <items unknown> }
+true a true undefined false undefined
+true
+3 sym proxy self
+a2
+true false false
+undefined false false
+undefined false false
+undefined false false
+undefined false false
+undefined false false
+undefined false false
+undefined false false
+setErrors 5
+true [object WeakSet] WeakSet { <items unknown> }
+true true false
+true
+true true true
+true false false
+false false
+false false
+false false
+false false
+false false
+addErrors 5
+false false
+false false
+typeErrors 9
+true true m 99
+true true s true
+ok

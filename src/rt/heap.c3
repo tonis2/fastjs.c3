@@ -70,6 +70,7 @@ fn void Heap.init(&self, usz limit = 0)
 	*self = { .limit = limit, .sweep_ratio = 2 };
 	self.atoms = mem::new_array(JsString*, 256);
 	self.gray.stack.init(mem, 256);
+	self.gray.weak_maps.init(mem, 16);
 	self.pages.init(mem);
 }
 
@@ -92,6 +93,7 @@ fn void Heap.free(&self)
 	}
 	free(self.atoms);
 	self.gray.stack.free();
+	self.gray.weak_maps.free();
 	foreach (page : self.pages) free(page);
 	self.pages.free();
 	*self = {};

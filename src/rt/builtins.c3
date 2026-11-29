@@ -167,6 +167,10 @@ fn Value? native_object_to_string(Vm* vm, Value this_value, Value[] args, JsFunc
 		case this_value.is_undefined(): tag = "[object Undefined]";
 		case this_value.is_null(): tag = "[object Null]";
 		case this_value.is_object() && this_value.as_object().kind == ARRAY: tag = "[object Array]";
+		case this_value.is_object() && this_value.as_object().kind == MAP:
+			tag = ((JsMap*)this_value.as_object()).is_set ? "[object Set]" : "[object Map]";
+		case this_value.is_object() && this_value.as_object().kind == WEAK_MAP:
+			tag = ((JsMap*)this_value.as_object()).is_set ? "[object WeakSet]" : "[object WeakMap]";
 		case this_value.is_function(): tag = "[object Function]";
 	}
 	return vm.atom_value(tag) ?? vm.oom()~;

@@ -229,6 +229,9 @@ fn String? Vm.format_value(&self, InspectCtx* ctx, Value v, int recurse)
 		case o.kind == MAP:
 			JsMap* m = (JsMap*)o;
 			open = string::tformat("%s(%d) {", name.len ? name : m.is_set ? "Set" : "Map", m.live);
+		case o.kind == WEAK_MAP:
+			JsMap* m = (JsMap*)o;
+			open = string::tformat("%s {", name.len ? name : m.is_set ? "WeakSet" : "WeakMap");
 		case o.kind == ARRAY_BUFFER:
 			open = string::tformat("%s {", name.len ? name : "ArrayBuffer");
 		case o.kind == COROUTINE:
@@ -278,6 +281,10 @@ fn String? Vm.format_value(&self, InspectCtx* ctx, Value v, int recurse)
 			}
 			output.push(string::tformat("%s => %s", self.format_child(ctx, e.key, recurse)!, self.format_child(ctx, e.value, recurse)!));
 		}
+	}
+	else if (o.kind == WEAK_MAP)
+	{
+		output.push("<items unknown>");
 	}
 	else if (o.kind == PROMISE)
 	{

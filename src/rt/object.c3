@@ -45,6 +45,7 @@ enum ObjectKind : char
 	ACCESSOR,
 	BOX,
 	MAP,
+	WEAK_MAP,
 	ITERATOR,
 	TYPED_ARRAY,
 	ARRAY_BUFFER,
@@ -392,6 +393,7 @@ fn usz extra_size(GcHeader* h)
 				case ARRAY:
 					n += (usz)((JsArray*)o).cap * Value::size;
 				case MAP:
+				case WEAK_MAP:
 					JsMap* m = (JsMap*)o;
 					n += (usz)m.cap * MapEntry::size + (usz)m.index_cap * uint::size;
 				case ARRAY_BUFFER:
@@ -428,6 +430,7 @@ fn void finalize(GcHeader* h)
 				case FUNCTION:
 					free(((JsFunction*)o).captures);
 				case MAP:
+				case WEAK_MAP:
 					free(((JsMap*)o).entries);
 					free(((JsMap*)o).index);
 				case ARRAY_BUFFER:

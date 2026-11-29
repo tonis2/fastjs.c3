@@ -26,10 +26,13 @@ const ushort GC_GRAY = 1;
 const ushort GC_COUNTED = 2;
 const ushort GC_VERIFIED = 4;
 const ushort GC_DOOMED = 8;
+const ushort GC_WEAK_QUEUED = 16;
 
 struct MarkStack
 {
 	List {GcHeader*} stack;
+	// Live WeakMap/WeakSet instances seen during this mark; resolved by ephemeron fixpoint.
+	List {JsMap*} weak_maps;
 	// Checking a finished mark: every block reached must already be marked.
 	bool verify;
 }
@@ -153,6 +156,7 @@ fn void Vm.start_marking(&self)
 	heap.poison = self.gc_stress;
 	heap.marked_live = 0;
 	heap.gray.stack.clear();
+	heap.gray.weak_maps.clear();
 	heap.marking = true;
 	self.mark_roots(&heap.gray);
 	heap.threshold = 0;
@@ -267,6 +271,8 @@ fn void Vm.mark_roots(&self, MarkStack* stack)
 	mark_ptr(stack, self.iterator_proto);
 	mark_ptr(stack, self.map_proto);
 	mark_ptr(stack, self.set_proto);
+	mark_ptr(stack, self.weak_map_proto);
+	mark_ptr(stack, self.weak_set_proto);
 	mark_ptr(stack, self.array_buffer_proto);
 	mark_ptr(stack, self.regexp_proto);
 	foreach (p : self.typed_protos) mark_ptr(stack, p);
@@ -332,6 +338,16 @@ fn void trace(MarkStack* stack, GcHeader* h)
 						mark_value(stack, m.entries[i].key);
 						mark_value(stack, m.entries[i].value);
 					}
+				case WEAK_MAP:
+					if (stack.verify)
+					{
+						stack.weak_maps.push((JsMap*)o);
+					}
+					else if (!(h.flags & GC_WEAK_QUEUED))
+					{
+						h.flags |= GC_WEAK_QUEUED;
+						stack.weak_maps.push((JsMap*)o);
+					}
 				case ITERATOR:
 					mark_value(stack, ((JsIterator*)o).target);
 				case TYPED_ARRAY:
@@ -371,6 +387,36 @@ fn void trace(MarkStack* stack, GcHeader* h)
 const uint SWEEP_SLICE = 1024;
 
 <*
+ Ephemeron fixpoint: mark WeakMap values whose keys are already marked, repeating until
+ newly marked objects stop waking up further keys or nested WeakMaps.
+*>
+fn void Vm.mark_ephemerons(&self)
+{
+	Heap* heap = &self.heap;
+	while (true)
+	{
+		bool progress = false;
+		foreach (m : heap.gray.weak_maps)
+		{
+			if (m.is_set) continue;
+			for (uint i = 0; i < m.used; i++)
+			{
+				Value k = m.entries[i].key;
+				if (k == EMPTY || !((GcHeader*)k.as_pointer()).marked) continue;
+				Value val = m.entries[i].value;
+				if (val.is_heap() && !((GcHeader*)val.as_pointer()).marked)
+				{
+					mark_value(&heap.gray, val);
+					progress = true;
+				}
+			}
+		}
+		if (!progress) break;
+		while (!self.mark_slice(uint::max)) {}
+	}
+}
+
+<*
  The remark: mark the roots again, drain the gray stack, then hand the dead to the lazy sweep.
  Shapes are swept at once, because dead ones must leave their parents' transition lists first.
 *>
@@ -380,7 +426,17 @@ fn void Vm.finish_marking(&self)
 	Heap* heap = &self.heap;
 	self.mark_roots(&heap.gray);
 	while (!self.mark_slice(uint::max)) {}
+	self.mark_ephemerons();
 	if (self.gc_stress || self.gc_verify) self.verify_marking();
+	sz pruned_bytes = 0;
+	foreach (m : heap.gray.weak_maps) pruned_bytes += m.prune_weak();
+	heap.gray.weak_maps.clear();
+	heap.take_growth();
+	if (pruned_bytes < 0)
+	{
+		usz shrunk = (usz)(-pruned_bytes);
+		heap.marked_live = heap.marked_live > shrunk ? heap.marked_live - shrunk : 0;
+	}
 	heap.marking = false;
 	heap.urgent = false;
 	usz live = heap.marked_live;
@@ -467,8 +523,31 @@ fn void Vm.verify_marking(&self)
 	MarkStack v = { .verify = true };
 	v.stack.init(mem, 256);
 	defer v.stack.free();
+	v.weak_maps.init(mem, 16);
+	defer v.weak_maps.free();
 	self.mark_roots(&v);
 	while (try h = v.stack.pop()) trace(&v, h);
+	while (true)
+	{
+		bool progress = false;
+		foreach (m : v.weak_maps)
+		{
+			if (m.is_set) continue;
+			for (uint i = 0; i < m.used; i++)
+			{
+				Value k = m.entries[i].key;
+				if (k == EMPTY || !(((GcHeader*)k.as_pointer()).flags & GC_VERIFIED)) continue;
+				Value val = m.entries[i].value;
+				if (val.is_heap() && !(((GcHeader*)val.as_pointer()).flags & GC_VERIFIED))
+				{
+					mark_value(&v, val);
+					progress = true;
+				}
+			}
+		}
+		if (!progress) break;
+		while (try h = v.stack.pop()) trace(&v, h);
+	}
 	for (GcHeader* h = self.heap.all; h; h = h.next) h.flags &= (ushort)~GC_VERIFIED;
 	for (GcHeader* h = self.heap.shapes; h; h = h.next) h.flags &= (ushort)~GC_VERIFIED;
 }

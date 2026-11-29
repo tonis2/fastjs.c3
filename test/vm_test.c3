@@ -137,3 +137,90 @@ fn void label_errors() @test
 		test::eq(run(&vm, "x: { for (;;) break x; } console.log('ok');"), "ok");
 	};
 }
+
+fn void weak_collections_reclaim_garbage() @test
+{
+	Vm vm;
+	vm.init()!!;
+	defer vm.free();
+	@pool()
+	{
+		String out = run(&vm, `
+			const wm = new WeakMap();
+			const ws = new WeakSet();
+			const live = [];
+			for (let i = 0; i < 50; i++) {
+				const k = { id: i };
+				live.push(k);
+				wm.set(k, { doubled: i * 2 });
+				ws.add(k);
+			}
+			for (let i = 0; i < 20000; i++) {
+				const dead = { n: i };
+				// Cyclic value pointing back at its own weak key must still be collected.
+				wm.set(dead, { back: dead, junk: [i, i + 1, i + 2, i + 3] });
+				ws.add(dead);
+			}
+			let sum = 0;
+			let present = 0;
+			for (const k of live) {
+				sum += wm.get(k).doubled;
+				if (ws.has(k)) present++;
+			}
+			console.log(sum, present);
+		`);
+		test::eq(out, "2450 50");
+	};
+	test::gt(vm.gc_count, 0u);
+	// 20,000 dead cyclic entries would take many megabytes if not collected and pruned.
+	test::lt(vm.heap.bytes, 12u * 1024 * 1024);
+}
+
+fn void weak_ephemerons_under_gc_stress() @test
+{
+	Vm vm;
+	vm.init()!!;
+	defer vm.free();
+	vm.gc_stress = true;
+	vm.heap.threshold = 0;
+	@pool()
+	{
+		String out = run(&vm, `
+			const root = { tag: "root" };
+			const symKey = Symbol("live");
+			const otherKey = { tag: "other" };
+			const wm1 = new WeakMap();
+			const wm2 = new WeakMap();
+			const wm3 = new WeakMap();
+			const outer = new WeakMap();
+			const ws = new WeakSet();
+			{
+				const k2 = { step: 2 };
+				const k3 = { step: 3 };
+				wm1.set(root, k2);
+				wm2.set(k2, k3);
+				wm3.set(k3, { answer: 42 });
+				// Inner WeakMap reachable only as a value of outer.
+				const inner = new WeakMap();
+				inner.set(otherKey, { nested: "yes" });
+				outer.set(root, inner);
+				wm1.set(symKey, { fromSym: 7 });
+				ws.add(root);
+			}
+			for (let i = 0; i < 600; i++) {
+				const k = { i };
+				wm1.set(k, { back: k, arr: [i, i + 1] });
+				ws.add(k);
+				if (i % 3 === 0) {
+					wm1.delete(k);
+					ws.delete(k);
+				}
+			}
+			const leaf = wm3.get(wm2.get(wm1.get(root)));
+			const nested = outer.get(root).get(otherKey);
+			console.log(leaf.answer, nested.nested, wm1.get(symKey).fromSym, ws.has(root));
+		`);
+		test::eq(out, "42 yes 7 true");
+	};
+	test::gt(vm.gc_count, 20u);
+}
