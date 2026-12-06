@@ -119,7 +119,13 @@ fn Value? native_object_freeze(Vm* vm, Value this_value, Value[] args, JsFunctio
 {
 	Value v = arg(args, 0);
 	if (!v.is_object()) return v;
-	JsObject* o = v.as_object();
+	vm.freeze_object(v.as_object())!;
+	return v;
+}
+
+<* Make all own properties read-only/non-configurable and seal extensions. *>
+fn void? Vm.freeze_object(&self, JsObject* o)
+{
 	uint n = o.shape.count;
 	if (n)
 	{
@@ -132,12 +138,33 @@ fn Value? native_object_freeze(Vm* vm, Value this_value, Value[] args, JsFunctio
 			PropFlags f = node.flags;
 			f.configurable = false;
 			if (!f.accessor) f.writable = false;
-			if (f != node.flags) o.reshape(&vm.heap, EMPTY, node.key, f) ?? vm.oom()~!;
+			if (f != node.flags) o.reshape(&self.heap, EMPTY, node.key, f) ?? self.oom()~!;
 		}
 	}
 	o.frozen_extensions = true;
 	if (o.kind == ARRAY) ((JsArray*)o).frozen = true;
-	return v;
+}
+
+<* Reverse lookup on an enum object: `MyEnum.name(value)` returns member name or undefined. *>
+fn Value? native_enum_name(Vm* vm, Value this_value, Value[] args, JsFunction* callee)
+{
+	if (!this_value.is_object()) return UNDEFINED;
+	Value want = arg(args, 0);
+	JsObject* o = this_value.as_object();
+	for (Shape* s = o.shape; s.parent; s = s.parent)
+	{
+		if (!s.flags.enumerable) continue;
+		if (strict_equals(o.slots[s.slot()], want)) return s.key;
+	}
+	return UNDEFINED;
+}
+
+<* Attach non-enumerable `.name(v)` to an enum object and freeze it. *>
+fn void? Vm.finalize_enum(&self, JsObject* o)
+{
+	JsFunction* fn_name = self.new_native("name", &native_enum_name, 1)!;
+	self.define(o, self.atoms.name, object_value(fn_name), {})!;
+	self.freeze_object(o)!;
 }
 
 fn Value? native_object_is_frozen(Vm* vm, Value this_value, Value[] args, JsFunction* callee)
@@ -1538,6 +1565,69 @@ fn Value? native_math_hypot(Vm* vm, Value this_value, Value[] args, JsFunction* 
 	return nan ? double_value(double::nan) : number(math::sqrt(sum));
 }
 
+<* Clamp x to [lo, hi], preserving NaN. *>
+fn double math_clamp(double x, double lo, double hi) @inline
+{
+	if (x != x || lo != lo || hi != hi) return double::nan;
+	return x < lo ? lo : (x > hi ? hi : x);
+}
+
+<* Linear interpolation from a to b by t. *>
+fn double math_lerp(double a, double b, double t) @inline => a + (b - a) * t;
+
+<* Framerate-independent exponential damping from a toward b. *>
+fn double math_damp(double a, double b, double rate, double dt) @inline => a + (b - a) * (1.0 - math::exp(-rate * dt));
+
+<* Shortest signed angle delta (to - from) wrapped into (-PI, PI]. *>
+fn double math_angle_diff(double from, double to) @inline
+{
+	double tau = 2.0 * math::PI;
+	double d = (to - from) % tau;
+	if (d > math::PI) d -= tau;
+	if (d <= -math::PI) d += tau;
+	return d;
+}
+
+<* Hermite smoothstep between edge0 and edge1. *>
+fn double math_smoothstep(double edge0, double edge1, double x) @inline
+{
+	double t = math_clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
+	return t * t * (3.0 - 2.0 * t);
+}
+
+<* Fractional part x - floor(x). *>
+fn double math_fract(double x) @inline => x - math::floor(x);
+
+fn Value? native_math_clamp(Vm* vm, Value this_value, Value[] args, JsFunction* callee)
+{
+	return number(math_clamp(vm.arg_number(args, 0)!, vm.arg_number(args, 1)!, vm.arg_number(args, 2)!));
+}
+
+fn Value? native_math_lerp(Vm* vm, Value this_value, Value[] args, JsFunction* callee)
+{
+	return number(math_lerp(vm.arg_number(args, 0)!, vm.arg_number(args, 1)!, vm.arg_number(args, 2)!));
+}
+
+fn Value? native_math_damp(Vm* vm, Value this_value, Value[] args, JsFunction* callee)
+{
+	return number(math_damp(vm.arg_number(args, 0)!, vm.arg_number(args, 1)!, vm.arg_number(args, 2)!, vm.arg_number(args, 3)!));
+}
+
+fn Value? native_math_angle_diff(Vm* vm, Value this_value, Value[] args, JsFunction* callee)
+{
+	return number(math_angle_diff(vm.arg_number(args, 0)!, vm.arg_number(args, 1)!));
+}
+
+fn Value? native_math_smoothstep(Vm* vm, Value this_value, Value[] args, JsFunction* callee)
+{
+	return number(math_smoothstep(vm.arg_number(args, 0)!, vm.arg_number(args, 1)!, vm.arg_number(args, 2)!));
+}
+
+fn Value? native_math_fract(Vm* vm, Value this_value, Value[] args, JsFunction* callee)
+{
+	return number(math_fract(vm.arg_number(args, 0)!));
+}
+
 // ---- JSON ----
 
 struct JsonWriter
@@ -1603,7 +1693,7 @@ fn void JsonWriter.newline(&self, int depth)
 *>
 fn bool? Vm.json_write(&self, JsonWriter* w, Value holder, Value key, Value v, int depth)
 {
-	if (v.is_object())
+	if (v.is_object() || v.is_vec())
 	{
 		Value to_json = self.get(v, self.atom_value("toJSON")!)!;
 		if (to_json.is_function())
@@ -2164,6 +2254,15 @@ fn void? Vm.init_lib(&self)
 	self.define_native(m, "imul", &native_math_imul, 2)!;
 	self.define_native(m, "random", &native_math_random, 0)!;
 	self.define_native(m, "hypot", &native_math_hypot, 2)!;
+	self.define_native(m, "clamp", &native_math_clamp, 3)!;
+	self.define_native(m, "lerp", &native_math_lerp, 3)!;
+	self.define_native(m, "damp", &native_math_damp, 4)!;
+	self.define_native(m, "angleDiff", &native_math_angle_diff, 2)!;
+	self.define_native(m, "smoothstep", &native_math_smoothstep, 3)!;
+	self.define_native(m, "fract", &native_math_fract, 1)!;
+	self.define_value(m, "TAU", double_value(2.0 * math::PI), {})!;
+	self.define_value(m, "DEG2RAD", double_value(math::PI / 180.0), {})!;
+	self.define_value(m, "RAD2DEG", double_value(180.0 / math::PI), {})!;
 	self.define_value(m, "E", double_value(math::E), {})!;
 	self.define_value(m, "LN2", double_value(math::LN2), {})!;
 	self.define_value(m, "LN10", double_value(math::LN10), {})!;

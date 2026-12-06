@@ -61,6 +61,8 @@ enum TokenKind : char (String text)
 	SEMICOLON { ";" },
 	COMMA { "," },
 	DOT { "." },
+	DOT_DOT { ".." },
+	DOT_DOT_EQ { "..=" },
 	ELLIPSIS { "..." },
 	QUESTION { "?" },
 	QUESTION_DOT { "?." },
@@ -520,7 +522,7 @@ fn void? Lexer.scan_number(&self, Token* tok)
 
 	bool underscores = false;
 	self.skip_digits(&underscores);
-	if (self.peek() == '.')
+	if (self.peek() == '.' && self.peek(1) != '.')
 	{
 		self.pos++;
 		self.skip_digits(&underscores);
@@ -760,6 +762,16 @@ fn void? Lexer.scan_punct(&self, Token* tok)
 			{
 				kind = ELLIPSIS;
 				len = 3;
+			}
+			else if (c1 == '.' && c2 == '=')
+			{
+				kind = DOT_DOT_EQ;
+				len = 3;
+			}
+			else if (c1 == '.')
+			{
+				kind = DOT_DOT;
+				len = 2;
 			}
 			else
 			{

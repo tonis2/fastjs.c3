@@ -90,6 +90,9 @@ fn void? Vm.init_builtins(&self)
 	self.define_value(self.global, "Infinity", double_value(double::inf), {})!;
 	self.define_value(self.global, "undefined", UNDEFINED, {})!;
 	self.init_lib()!;
+	self.init_vec()!;
+	self.init_binary()!;
+	self.init_struct_pool()!;
 	self.init_regexp()!;
 	self.init_coroutines()!;
 	self.init_proxy()!;
@@ -156,6 +159,8 @@ fn Value? native_has_own_property(Vm* vm, Value this_value, Value[] args, JsFunc
 	JsObject* o = this_value.as_object();
 	if (o.is_proxy) return boolean(vm.proxy_has_own(o, key)!);
 	if (o.kind == ARRAY && key.is_int()) return boolean(((JsArray*)o).get((uint)key.as_int()) != EMPTY);
+	if (o.kind == STRUCT_VIEW) return boolean(((JsStructView*)o).stype.find_field(key) != null || o.find_own(key) != null);
+	if (o.kind == STRUCT_ARRAY && key.is_int()) return boolean((uint)key.as_int() < ((JsStructArray*)o).length);
 	return boolean(o.find_own(key) != null);
 }
 
@@ -172,6 +177,10 @@ fn Value? native_object_to_string(Vm* vm, Value this_value, Value[] args, JsFunc
 		case this_value.is_object() && this_value.as_object().kind == WEAK_MAP:
 			tag = ((JsMap*)this_value.as_object()).is_set ? "[object WeakSet]" : "[object WeakMap]";
 		case this_value.is_function(): tag = "[object Function]";
+		case this_value.is_vec(): tag = "[object Vec]";
+		case this_value.is_object() && this_value.as_object().kind == STRUCT_TYPE: tag = "[object StructType]";
+		case this_value.is_object() && this_value.as_object().kind == STRUCT_VIEW: tag = "[object StructView]";
+		case this_value.is_object() && this_value.as_object().kind == STRUCT_ARRAY: tag = "[object StructArray]";
 	}
 	return vm.atom_value(tag) ?? vm.oom()~;
 }
@@ -208,6 +217,7 @@ fn Value? native_object_get_prototype_of(Vm* vm, Value this_value, Value[] args,
 		case v.is_string(): proto = vm.string_proto;
 		case v.is_number(): proto = vm.number_proto;
 		case v.is_bool(): proto = vm.boolean_proto;
+		case v.is_vec(): proto = vm.vec_proto;
 		default: proto = vm.object_proto;
 	}
 	return proto ? object_value(proto) : NULL;

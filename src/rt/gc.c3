@@ -235,6 +235,11 @@ fn void Vm.mark_roots(&self, MarkStack* stack)
 	mark_ptr(stack, self.async_function_proto);
 	mark_ptr(stack, self.generator_function_proto);
 	mark_ptr(stack, self.data_view_proto);
+	mark_ptr(stack, self.binary_writer_proto);
+	mark_ptr(stack, self.binary_reader_proto);
+	mark_ptr(stack, self.struct_type_proto);
+	mark_ptr(stack, self.struct_view_proto);
+	mark_ptr(stack, self.struct_array_proto);
 	mark_ptr(stack, self.proxy_holder);
 	mark_ptr(stack, self.promise_proto);
 	for (sz i = self.job_head; i < self.jobs.len(); i++) mark_job(stack, &self.jobs[i]);
@@ -282,6 +287,7 @@ fn void Vm.mark_roots(&self, MarkStack* stack)
 	mark_value(stack, self.sym_species);
 	mark_value(stack, self.sym_to_primitive);
 	mark_ptr(stack, self.date_proto);
+	mark_ptr(stack, self.vec_proto);
 	mark_value(stack, self.promise_ctor);
 }
 
@@ -300,6 +306,7 @@ fn void trace(MarkStack* stack, GcHeader* h)
 			JsString* str = (JsString*)h;
 			if (str.buffered()) mark_ptr(stack, str.buffer());
 		case STRBUF:
+		case VEC:
 			break;
 		case SYMBOL:
 			mark_value(stack, ((JsSymbol*)h).description);
@@ -353,6 +360,20 @@ fn void trace(MarkStack* stack, GcHeader* h)
 				case TYPED_ARRAY:
 				case DATA_VIEW:
 					mark_ptr(stack, ((JsTypedArray*)o).buffer);
+				case BINARY_READER:
+					mark_ptr(stack, ((JsBinaryReader*)o).buffer);
+				case STRUCT_TYPE:
+					JsStructType* st = (JsStructType*)o;
+					for (uint i = 0; i < st.field_count; i++) mark_value(stack, st.fields[i].key);
+				case STRUCT_VIEW:
+					JsStructView* sv = (JsStructView*)o;
+					mark_ptr(stack, sv.stype);
+					mark_ptr(stack, sv.buffer);
+				case STRUCT_ARRAY:
+					JsStructArray* sa = (JsStructArray*)o;
+					mark_ptr(stack, sa.stype);
+					mark_ptr(stack, sa.buffer);
+					mark_ptr(stack, sa.cursor);
 				case REGEXP:
 					mark_value(stack, ((JsRegExp*)o).source);
 					mark_value(stack, ((JsRegExp*)o).flags);

@@ -63,6 +63,8 @@ struct FuncState
 	List {Value} consts;
 	List {FunctionProto*} protos;
 	List {Handler} handlers;
+	List {JumpTable} jump_tables;
+	List {uint} jump_targets;
 	// How the source wrote each call's callee: `sites` indexes `site_text`, and
 	// both are copied into the proto's block (`new_proto`).
 	List {SiteSpan} sites;
@@ -296,7 +298,7 @@ fn void? Codegen.init_storage(&self, Binding* b)
 {
 	if (b.is_slot)
 	{
-		if (b.kind == LET || b.kind == CONST || b.kind == CLASS)
+		if (b.kind == LET || b.kind == CONST || b.kind == CLASS || b.kind == ENUM || b.kind == STRUCT)
 		{
 			uint t = self.alloc()!;
 			self.emit_abc(LOADTDZ, t);
@@ -350,7 +352,7 @@ fn void? Codegen.store_binding(&self, Node* ident, uint src, bool init)
 		self.emit_abx(SETGLOBAL, src, self.atom_const(ident.name)!);
 		return;
 	}
-	if (!init && (b.kind == CONST || b.kind == SELF))
+	if (!init && (b.kind == CONST || b.kind == SELF || b.kind == ENUM || b.kind == STRUCT))
 	{
 		self.emit_abx(THROWCONST, 0, self.atom_const(ident.name)!);
 		return;
@@ -410,6 +412,8 @@ fn void Codegen.begin_function(&self, FuncState* fs, FuncInfo* info)
 	fs.consts.init(self.arena);
 	fs.protos.init(self.arena);
 	fs.handlers.init(self.arena);
+	fs.jump_tables.init(self.arena);
+	fs.jump_targets.init(self.arena);
 	fs.sites.init(self.arena);
 	fs.site_text.init(self.arena, 256);
 	self.fs = fs;
@@ -462,6 +466,8 @@ fn FunctionProto* new_proto(FuncState* fs, String name, sz captures)
 	sz consts_at = place(&size, fs.consts.len() * Value::size);
 	sz protos_at = place(&size, fs.protos.len() * uptr::size);
 	sz handlers_at = place(&size, fs.handlers.len() * Handler::size);
+	sz jtables_at = place(&size, fs.jump_tables.len() * JumpTable::size);
+	sz jtargets_at = place(&size, fs.jump_targets.len() * uint::size);
 	sz captures_at = place(&size, captures * CaptureSource::size);
 	sz sites_at = place(&size, fs.sites.len() * SiteName::size);
 	sz text_at = place(&size, fs.site_text.len() + 1);
@@ -480,6 +486,10 @@ fn FunctionProto* new_proto(FuncState* fs, String name, sz captures)
 	p.protos[..] = fs.protos.array_view()[..];
 	p.handlers = ((Handler*)(block + handlers_at))[:fs.handlers.len()];
 	p.handlers[..] = fs.handlers.array_view()[..];
+	p.jump_tables = ((JumpTable*)(block + jtables_at))[:fs.jump_tables.len()];
+	p.jump_tables[..] = fs.jump_tables.array_view()[..];
+	p.jump_targets = ((uint*)(block + jtargets_at))[:fs.jump_targets.len()];
+	p.jump_targets[..] = fs.jump_targets.array_view()[..];
 	p.captures = ((CaptureSource*)(block + captures_at))[:captures];
 	p.site_text = (String)((char*)(block + text_at))[:fs.site_text.len()];
 	p.site_text[..] = fs.site_text.str_view()[..];
@@ -579,6 +589,8 @@ fn void FuncState.free_parts(&self)
 	self.consts.free();
 	self.protos.free();
 	self.handlers.free();
+	self.jump_tables.free();
+	self.jump_targets.free();
 	self.sites.free();
 	self.site_text.free();
 }
@@ -1172,6 +1184,11 @@ fn void? Codegen.expr(&self, Node* e, uint dest)
 		case NEW:
 			self.construct(e, dest)!;
 		case MEMBER:
+			if (try enum_val = try_enum_const(e))
+			{
+				self.load_value(dest, rt::integer(enum_val))!;
+				break;
+			}
 			if (e.a.kind == SUPER)
 			{
 				if (e.flags.computed)
@@ -1243,6 +1260,8 @@ fn void? Codegen.expr(&self, Node* e, uint dest)
 			self.expr(e.a, v)!;
 			self.fs.line = e.line;
 			self.emit_abc(DYNIMPORT, v, v);
+		case MATCH:
+			self.expr_match(e, dest)!;
 		case SUPER:
 			return self.fail(e, "'super' keyword unexpected here")~;
 		default:
@@ -1731,8 +1750,44 @@ fn int? Codegen.arguments(&self, Node*[] args, uint base)
 	return (int)args.len;
 }
 
+<* Match an unshadowed `Math.<op>(...)` call with exact arity and no spread arguments. *>
+fn MathIntrinsic? match_math_intrinsic(Node* e)
+{
+	Node* callee = e.a;
+	if (e.flags.optional || callee.kind != MEMBER || callee.flags.computed || callee.flags.optional) return NOT_FOUND~;
+	if (callee.a.kind != IDENT || callee.a.name != "Math" || callee.a.sema != null) return NOT_FOUND~;
+	foreach (arg : e.list)
+	{
+		if (arg.kind == SPREAD) return NOT_FOUND~;
+	}
+	foreach (op : MathIntrinsic::values)
+	{
+		if (op.name == callee.name && e.list.len == op.arity) return op;
+	}
+	return NOT_FOUND~;
+}
+
 fn void? Codegen.call(&self, Node* e, uint dest)
 {
+	if (try op = match_math_intrinsic(e))
+	{
+		uint argc = op.arity;
+		if (argc == 1)
+		{
+			uint saved = self.fs.free_reg;
+			uint r0 = self.expr_any(e.list[0])!;
+			self.fs.line = e.line;
+			self.emit_abc(MATH_OP, dest, r0, (uint)op.ordinal);
+			self.release(saved);
+			return;
+		}
+		uint arg_base = self.alloc(argc)!;
+		for (uint i = 0; i < argc; i++) self.expr(e.list[i], arg_base + i)!;
+		self.fs.line = e.line;
+		self.emit_abc(MATH_OP, dest, arg_base, (uint)op.ordinal);
+		self.release(arg_base);
+		return;
+	}
 	Node* callee = e.a;
 	uint base = self.alloc(2)!;
 	if (callee.kind == MEMBER && callee.a.kind == SUPER)
@@ -2061,6 +2116,7 @@ fn void? Codegen.stmt_labeled(&self, Node* n)
 		case WHILE:
 		case FOR:
 		case FOR_OF:
+		case FOR_RANGE:
 		case FOR_IN:
 			self.fs.pending_labels = n;
 			self.stmt(body)!;
@@ -2160,6 +2216,12 @@ fn void? Codegen.stmt(&self, Node* n)
 		case FOR_OF:
 		case FOR_IN:
 			self.stmt_for_of(n)!;
+		case FOR_RANGE:
+			self.stmt_for_range(n)!;
+		case ENUM_DECL:
+			self.stmt_enum(n)!;
+		case STRUCT_DECL:
+			self.stmt_struct(n)!;
 		case RETURN:
 			uint v;
 			if (n.a)
@@ -2768,4 +2830,290 @@ fn void? Codegen.class_expr(&self, Node* n, uint dest, String name_hint)
 	}
 	if (state) self.emit_abc(RUNINITS, cls, state, rt::DEC_CLASS_EXTRAS);
 	if (dest != cls) self.emit_abc(MOVE, dest, cls);
+}
+
+// ---- fastjs extensions: enum, struct, match, for-range ----
+
+<* If e is `EnumName.MEMBER` referencing a local/module enum declaration, return its integer value. *>
+fn int? try_enum_const(Node* e)
+{
+	if (e.kind != MEMBER || e.flags.computed || e.flags.optional) return NOT_FOUND~;
+	if (e.a.kind != IDENT || !e.a.sema) return NOT_FOUND~;
+	Binding* b = e.a.sema;
+	if (b.kind != ENUM || !b.decl || b.decl.kind != ENUM_DECL) return NOT_FOUND~;
+	foreach (m : b.decl.list)
+	{
+		if (m.name == e.name) return (int)m.number;
+	}
+	return NOT_FOUND~;
+}
+
+<* If e is a compile-time int32 literal, negated int32 literal, or local enum member, return it. *>
+fn int? try_const_int(Node* e)
+{
+	if (e.kind == NUMBER)
+	{
+		double d = e.number;
+		if (d >= (double)int::min && d <= (double)int::max && (double)(int)d == d) return (int)d;
+		return NOT_FOUND~;
+	}
+	if (e.kind == UNARY && e.op == MINUS && e.a.kind == NUMBER)
+	{
+		double d = -e.a.number;
+		if (d >= (double)int::min && d <= (double)int::max && (double)(int)d == d) return (int)d;
+		return NOT_FOUND~;
+	}
+	return try_enum_const(e);
+}
+
+<* Emit runtime object for `enum Name { ... }`, attach `.name(v)`, freeze, and store in binding. *>
+fn void? Codegen.stmt_enum(&self, Node* n)
+{
+	uint obj = self.alloc()!;
+	self.emit_abc(NEWOBJ, obj);
+	uint val = self.alloc()!;
+	foreach (m : n.list)
+	{
+		self.load_value(val, rt::integer((int)m.number))!;
+		uint kidx = self.const_index(self.atom(m.name)!)!;
+		if (kidx < 256)
+		{
+			self.emit_abc(INITPROP, obj, kidx, val);
+		}
+		else
+		{
+			uint kr = self.alloc()!;
+			self.emit_abx(LOADK, kr, kidx);
+			self.emit_abc(INITELEM, obj, kr, val);
+			self.release(kr);
+		}
+	}
+	self.release(val);
+	self.emit_abc(BUILD_ENUM, obj);
+	self.store_binding_value(n.sema, obj)!;
+	self.release(obj);
+}
+
+<* Emit runtime `Struct.define(name, schemaObj)` for `struct Name { field: type }`. *>
+fn void? Codegen.stmt_struct(&self, Node* n)
+{
+	uint base = self.alloc(4)!;
+	self.emit_abx(GETGLOBAL, base + 1, self.atom_const("Struct")!);
+	self.get_key(base, base + 1, self.atom("define")!)!;
+	self.emit_abx(LOADK, base + 2, self.const_index(self.atom(n.name)!)!);
+	self.emit_abc(NEWOBJ, base + 3);
+	uint tval = self.alloc()!;
+	foreach (f : n.list)
+	{
+		self.emit_abx(LOADK, tval, self.const_index(self.atom(f.a.name)!)!);
+		uint kidx = self.const_index(self.atom(f.name)!)!;
+		if (kidx < 256)
+		{
+			self.emit_abc(INITPROP, base + 3, kidx, tval);
+		}
+		else
+		{
+			uint kr = self.alloc()!;
+			self.emit_abx(LOADK, kr, kidx);
+			self.emit_abc(INITELEM, base + 3, kr, tval);
+			self.release(kr);
+		}
+	}
+	self.release(tval);
+	self.emit_abc(CALL, base, 2);
+	self.store_binding_value(n.sema, base)!;
+	self.release(base);
+}
+
+<* Compile `for (const i of start..end)` / `start..=end` into unboxed int32 range opcodes. *>
+fn void? Codegen.stmt_for_range(&self, Node* n)
+{
+	Scope* scope = n.sema;
+	foreach (b : scope.bindings) self.alloc_storage(b)!;
+	foreach (b : scope.bindings) self.init_storage(b)!;
+	uint base = self.alloc(2)!;
+	self.expr(n.b, base)!;
+	self.expr(n.c, base + 1)!;
+	self.fs.line = n.line;
+	Op prep_op = n.flags.inclusive ? FORRANGE_PREP_INC : FORRANGE_PREP;
+	Op step_op = n.flags.inclusive ? FORRANGE_STEP_INC : FORRANGE_STEP;
+	uint exit = self.emit_jump(prep_op, base)!;
+	uint body_top = self.pc();
+	if (n.a.kind == VAR_DECL)
+	{
+		foreach (b : scope.bindings)
+		{
+			if (b.captured) self.init_storage(b)!;
+		}
+		self.assign_pattern(n.a.list[0].a, base, true)!;
+	}
+	else
+	{
+		self.assign_pattern(n.a, base, false)!;
+	}
+	JumpCtx* loop = self.push_jump(LOOP);
+	self.stmt(n.d)!;
+	self.fs.jumps = loop.outer;
+	uint step_pc = self.pc();
+	self.patch_all(&loop.continues, step_pc)!;
+	self.jump_back(step_op, base, body_top)!;
+	self.patch(exit)!;
+	self.patch_all(&loop.breaks, self.pc())!;
+	self.release(base);
+}
+
+<* Compile `match (discriminant) { ... }`, using O(1) SWITCH_TABLE for dense integer/enum arms. *>
+fn void? Codegen.expr_match(&self, Node* e, uint dest)
+{
+	uint d = self.alloc()!;
+	self.expr(e.a, d)!;
+
+	// Check whether all non-default patterns are compile-time ints fitting a dense jump table.
+	bool all_int = true;
+	int min_v = int::max;
+	int max_v = int::min;
+	uint int_cases = 0;
+	int default_arm = -1;
+	foreach (i, arm : e.list)
+	{
+		if (arm.flags.is_default)
+		{
+			default_arm = (int)i;
+			continue;
+		}
+		foreach (pat : arm.list)
+		{
+			int? iv = try_const_int(pat);
+			if (catch iv)
+			{
+				all_int = false;
+				break;
+			}
+			if (iv < min_v) min_v = iv;
+			if (iv > max_v) max_v = iv;
+			int_cases++;
+		}
+	}
+
+	bool use_table = all_int && int_cases >= 2 && ((long)max_v - (long)min_v) <= 128 && self.fs.jump_tables.len() < 65535;
+	List {uint} to_end;
+	to_end.init(mem);
+	defer to_end.free();
+
+	if (use_table)
+	{
+		uint span = (uint)((long)max_v - (long)min_v + 1);
+		uint tbl_idx = (uint)self.fs.jump_tables.len();
+		uint tgt_off = (uint)self.fs.jump_targets.len();
+		for (uint s = 0; s < span; s++) self.fs.jump_targets.push(0);
+		self.fs.jump_tables.push({ .min_val = min_v, .default_pc = 0, .offset = tgt_off, .count = span });
+		self.fs.line = e.line;
+		self.emit_abx(SWITCH_TABLE, d, tbl_idx);
+
+		uint[] arm_pcs = mem::new_array(uint, e.list.len ? e.list.len : 1);
+		defer free(arm_pcs);
+		foreach (i, arm : e.list)
+		{
+			arm_pcs[i] = self.pc();
+			if (arm.flags.expression_body)
+			{
+				if (dest == DISCARD)
+				{
+					self.expr_discard(arm.a)!;
+				}
+				else
+				{
+					self.expr(arm.a, dest)!;
+				}
+			}
+			else
+			{
+				self.block(arm.a)!;
+				if (dest != DISCARD) self.emit_abc(LOADUNDEF, dest);
+			}
+			to_end.push(self.emit_jump(JMP)!);
+		}
+		uint def_pc = default_arm >= 0 ? arm_pcs[default_arm] : self.pc();
+		if (default_arm < 0 && dest != DISCARD) self.emit_abc(LOADUNDEF, dest);
+		uint end_pc = self.pc();
+		self.patch_all(&to_end, end_pc)!;
+
+		// Fill jump table slots with default_pc, then first-arm-wins per pattern value.
+		for (uint s = 0; s < span; s++) self.fs.jump_targets[(sz)tgt_off + s] = def_pc;
+		bool[] filled = mem::new_array(bool, span);
+		defer free(filled);
+		foreach (i, arm : e.list)
+		{
+			if (arm.flags.is_default) continue;
+			foreach (pat : arm.list)
+			{
+				int iv = try_const_int(pat)!!;
+				uint idx = (uint)((long)iv - (long)min_v);
+				if (!filled[idx])
+				{
+					filled[idx] = true;
+					self.fs.jump_targets[(sz)tgt_off + idx] = arm_pcs[i];
+				}
+			}
+		}
+		self.fs.jump_tables[tbl_idx].default_pc = def_pc;
+		self.release(d);
+		return;
+	}
+
+	// General fallback: check each arm's patterns sequentially with SEQ + JMPT.
+	uint[] arm_jumps = mem::new_array(uint, e.list.len ? e.list.len : 1);
+	defer free(arm_jumps);
+	List {uint} pat_jumps;
+	pat_jumps.init(mem);
+	defer pat_jumps.free();
+	List {uint} pat_arms;
+	pat_arms.init(mem);
+	defer pat_arms.free();
+
+	foreach (i, arm : e.list)
+	{
+		if (arm.flags.is_default) continue;
+		foreach (pat : arm.list)
+		{
+			uint t = self.alloc()!;
+			self.expr(pat, t)!;
+			self.emit_abc(SEQ, t, d, t);
+			pat_jumps.push(self.emit_jump(JMPT, t)!);
+			pat_arms.push((uint)i);
+			self.release(t);
+		}
+	}
+	uint to_default = self.emit_jump(JMP)!;
+	foreach (i, arm : e.list)
+	{
+		uint arm_pc = self.pc();
+		arm_jumps[i] = arm_pc;
+		if (arm.flags.is_default) self.patch(to_default)!;
+		if (arm.flags.expression_body)
+		{
+			if (dest == DISCARD)
+			{
+				self.expr_discard(arm.a)!;
+			}
+			else
+			{
+				self.expr(arm.a, dest)!;
+			}
+		}
+		else
+		{
+			self.block(arm.a)!;
+			if (dest != DISCARD) self.emit_abc(LOADUNDEF, dest);
+		}
+		to_end.push(self.emit_jump(JMP)!);
+	}
+	if (default_arm < 0)
+	{
+		self.patch(to_default)!;
+		if (dest != DISCARD) self.emit_abc(LOADUNDEF, dest);
+	}
+	foreach (j, jmp_pc : pat_jumps) self.patch_to(jmp_pc, arm_jumps[pat_arms[j]])!;
+	self.patch_all(&to_end, self.pc())!;
+	self.release(d);
 }

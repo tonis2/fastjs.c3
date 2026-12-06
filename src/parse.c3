@@ -17,6 +17,10 @@ struct Parser
 	bool in_async;
 	bool in_generator;
 	bool is_module;
+	// True while parsing the start expression of a `for (... of start..end)` head.
+	bool in_range_head;
+	// True while parsing a `match` arm pattern so `pat => body` is not parsed as an arrow function.
+	bool in_match_pattern;
 	// `{ a = 1 }` literals not yet turned into patterns; any left at the end is an error.
 	int cover_inits;
 	Token cover_init_tok;
@@ -301,6 +305,8 @@ fn Node*? Parser.parse_statement(&self, bool top_level = false)
 		case IDENT:
 			if (self.at_word("let")) return self.parse_declaration_statement();
 			Token next = self.peek()!;
+			if (self.at_word("enum") && next.kind == IDENT && !next.nl_before) return self.parse_enum();
+			if (self.at_word("struct") && next.kind == IDENT && !next.nl_before) return self.parse_struct();
 			if (next.kind == COLON) return self.parse_labeled();
 			if (self.at_word("async") && next.kind == KW_FUNCTION && !next.nl_before)
 			{
@@ -312,7 +318,14 @@ fn Node*? Parser.parse_statement(&self, bool top_level = false)
 	}
 	Node* n = self.node(EXPR_STMT, &t);
 	n.a = self.parse_expression()!;
-	self.consume_semicolon()!;
+	if (n.a.kind == MATCH)
+	{
+		(void)self.eat(SEMICOLON)!;
+	}
+	else
+	{
+		self.consume_semicolon()!;
+	}
 	return n;
 }
 
@@ -465,7 +478,25 @@ fn Node*? Parser.parse_for(&self)
 			init = self.to_pattern(init, false)!;
 		}
 		n.a = init;
-		n.b = of ? self.parse_assignment()! : self.parse_expression()!;
+		if (of && !is_await)
+		{
+			bool was_range = self.in_range_head;
+			self.in_range_head = true;
+			Node*? start_expr = self.parse_assignment();
+			self.in_range_head = was_range;
+			n.b = start_expr!;
+			if (self.tok.kind == DOT_DOT || self.tok.kind == DOT_DOT_EQ)
+			{
+				n.kind = FOR_RANGE;
+				n.flags.inclusive = self.tok.kind == DOT_DOT_EQ;
+				self.advance()!;
+				n.c = self.parse_assignment()!;
+			}
+		}
+		else
+		{
+			n.b = of ? self.parse_assignment()! : self.parse_expression()!;
+		}
 		self.expect(RPAREN)!;
 		n.d = self.parse_statement()!;
 		return n;
@@ -730,6 +761,10 @@ fn Node*? Parser.parse_export(&self, Node* decorators = null)
 			n.a = self.parse_function(&at, true, false)!;
 		case at.kind == KW_CLASS:
 			n.a = self.parse_class(true)!;
+		case self.at_word("enum") && self.peek()!.kind == IDENT:
+			n.a = self.parse_enum()!;
+		case self.at_word("struct") && self.peek()!.kind == IDENT:
+			n.a = self.parse_struct()!;
 		case self.at_word("async"):
 			self.advance()!;
 			if (self.tok.kind != KW_FUNCTION) return self.unexpected()~;
@@ -1533,6 +1568,12 @@ fn Node*? Parser.parse_suffixes(&self, Node* e, bool allow_call)
 			case DOT:
 				self.advance()!;
 				e = self.member_name(e, false)!;
+			case DOT_DOT:
+				// Preserve standard JS `1..toString()` (which is `(1.).toString()`) outside `for (.. of a..b)`.
+				if (self.in_range_head || e.kind != NUMBER || e.name.contains(".")) break LOOP;
+				e.name = self.src[e.start : self.tok.start - e.start + 1];
+				self.advance()!;
+				e = self.member_name(e, false)!;
 			case QUESTION_DOT:
 				if (!allow_call) return self.fail("optional chaining is not allowed in a 'new' callee")~;
 				self.advance()!;
@@ -1649,13 +1690,17 @@ fn Node*? Parser.parse_primary(&self)
 			n.name = re.text(self.src);
 			return n;
 		case IDENT:
+			if (self.at_word("match") && self.peek()!.kind == LPAREN)
+			{
+				return self.parse_match();
+			}
 			if (self.at_word("async"))
 			{
 				Token next = self.peek()!;
 				if (!next.nl_before && (next.kind == KW_FUNCTION || next.kind == IDENT || next.kind == LPAREN)) return self.parse_async(&t, next.kind);
 			}
 			self.advance()!;
-			if (self.tok.kind == ARROW && !self.tok.nl_before)
+			if (!self.in_match_pattern && self.tok.kind == ARROW && !self.tok.nl_before)
 			{
 				self.tok = t;
 				self.lx.state = t.at;
@@ -1722,7 +1767,7 @@ fn Node*? Parser.parse_async(&self, Token* start, TokenKind next)
 			return self.parse_arrow(start, self.one(param), true);
 		default:
 			Node*[] args = self.parse_arguments()!;
-			if (self.tok.kind == ARROW && !self.tok.nl_before) return self.parse_arrow(start, self.to_params(args)!, true);
+			if (!self.in_match_pattern && self.tok.kind == ARROW && !self.tok.nl_before) return self.parse_arrow(start, self.to_params(args)!, true);
 			Node* call = self.node(CALL, start);
 			call.a = self.ident_from(start);
 			call.list = args;
@@ -1756,7 +1801,7 @@ fn Node*? Parser.parse_parenthesized(&self)
 	}
 	self.expect(RPAREN)!;
 	Node*[] items = self.finish(m);
-	if (self.tok.kind == ARROW && !self.tok.nl_before) return self.parse_arrow(&t, self.to_params(items)!, false);
+	if (!self.in_match_pattern && self.tok.kind == ARROW && !self.tok.nl_before) return self.parse_arrow(&t, self.to_params(items)!, false);
 	if (items.len == 0 || trailing_comma || items[^1].kind == SPREAD) return self.fail_at(&t, "invalid parenthesized expression")~;
 	Node* e;
 	if (items.len == 1)
@@ -1910,4 +1955,220 @@ fn Node*? Parser.parse_object_member(&self)
 	}
 	p.b = value;
 	return p;
+}
+
+// ---- fastjs extensions: enum, struct, match ----
+
+<* Evaluate a compile-time constant integer expression inside an `enum` initializer. *>
+fn int? Parser.eval_enum_const(&self, Node* e, Node*[] prior)
+{
+	Token at = { .line = e.line, .col = e.col };
+	switch (e.kind)
+	{
+		case NUMBER:
+			double d = e.number;
+			if (!(d >= (double)int::min && d <= (double)int::max) || (double)(int)d != d)
+			{
+				return self.fail_at(&at, "enum value must be a 32-bit integer")~;
+			}
+			return (int)d;
+		case IDENT:
+			foreach (m : prior)
+			{
+				if (m.name == e.name) return (int)m.number;
+			}
+			return self.fail_at(&at, "unknown enum member in initializer")~;
+		case UNARY:
+			int v = self.eval_enum_const(e.a, prior)!;
+			switch (e.op)
+			{
+				case PLUS: return v;
+				case MINUS: return -v;
+				case TILDE: return ~v;
+				default: return self.fail_at(&at, "unsupported operator in enum initializer")~;
+			}
+		case BINARY:
+			int l = self.eval_enum_const(e.a, prior)!;
+			int r = self.eval_enum_const(e.b, prior)!;
+			switch (e.op)
+			{
+				case PLUS: return l + r;
+				case MINUS: return l - r;
+				case STAR: return l * r;
+				case SLASH:
+					if (r == 0) return self.fail_at(&at, "division by zero in enum initializer")~;
+					return l / r;
+				case PERCENT:
+					if (r == 0) return self.fail_at(&at, "modulo by zero in enum initializer")~;
+					return l % r;
+				case SHL: return l << (r & 31);
+				case SAR: return l >> (r & 31);
+				case SHR: return (int)((uint)l >> (r & 31));
+				case AMP: return l & r;
+				case PIPE: return l | r;
+				case CARET: return l ^ r;
+				default: return self.fail_at(&at, "unsupported operator in enum initializer")~;
+			}
+		default:
+			return self.fail_at(&at, "enum initializer must be a constant integer expression")~;
+	}
+}
+
+<* Parse `enum Name { A, B = 5, C = 1 << 2 }`. *>
+fn Node*? Parser.parse_enum(&self)
+{
+	Token t = self.tok;
+	self.advance()!; // `enum`
+	Node* n = self.node(ENUM_DECL, &t);
+	n.flags.declaration = true;
+	if (self.tok.kind != IDENT) return self.fail("expected enum name")~;
+	n.name = self.text();
+	self.advance()!;
+	self.expect(LBRACE)!;
+	sz m = self.scratch.len();
+	int next_val = 0;
+	while (self.tok.kind != RBRACE && self.tok.kind != EOF)
+	{
+		Token mt = self.tok;
+		if (mt.kind != IDENT && !mt.kind.is_keyword()) return self.unexpected()~;
+		String mname = mt.text(self.src);
+		Node*[] prior = self.scratch.array_view()[m..];
+		foreach (prev_m : prior)
+		{
+			if (prev_m.name == mname) return self.fail_at(&mt, "duplicate enum member")~;
+		}
+		self.advance()!;
+		Node* item = self.node(PROPERTY, &mt);
+		item.name = mname;
+		if (self.eat(ASSIGN)!)
+		{
+			item.a = self.parse_assignment()!;
+			next_val = self.eval_enum_const(item.a, prior)!;
+		}
+		item.number = (double)next_val;
+		next_val++;
+		self.scratch.push(item);
+		if (!self.eat(COMMA)!) break;
+	}
+	self.expect(RBRACE)!;
+	n.list = self.finish(m);
+	return n;
+}
+
+fn bool is_struct_field_type(String s)
+{
+	return s == "bool" || s == "i8" || s == "u8" || s == "i16" || s == "u16"
+		|| s == "i32" || s == "u32" || s == "f32" || s == "f64"
+		|| s == "vec2" || s == "vec3" || s == "vec4";
+}
+
+<* Parse `struct Name { x: f32, pos: vec3 }`. *>
+fn Node*? Parser.parse_struct(&self)
+{
+	Token t = self.tok;
+	self.advance()!; // `struct`
+	Node* n = self.node(STRUCT_DECL, &t);
+	n.flags.declaration = true;
+	if (self.tok.kind != IDENT) return self.fail("expected struct name")~;
+	n.name = self.text();
+	self.advance()!;
+	self.expect(LBRACE)!;
+	sz m = self.scratch.len();
+	while (self.tok.kind != RBRACE && self.tok.kind != EOF)
+	{
+		Token ft = self.tok;
+		if (ft.kind != IDENT && !ft.kind.is_keyword()) return self.unexpected()~;
+		String fname = ft.text(self.src);
+		foreach (prev_f : self.scratch.array_view()[m..])
+		{
+			if (prev_f.name == fname) return self.fail_at(&ft, "duplicate struct field")~;
+		}
+		self.advance()!;
+		self.expect(COLON)!;
+		Token tt = self.tok;
+		if (tt.kind != IDENT || !is_struct_field_type(tt.text(self.src)))
+		{
+			return self.fail_at(&tt, "expected struct field type (bool, i8..u32, f32, f64, vec2..vec4)")~;
+		}
+		Node* type_node = self.ident_from(&tt);
+		self.advance()!;
+		Node* field = self.node(PROPERTY, &ft);
+		field.name = fname;
+		field.a = type_node;
+		self.scratch.push(field);
+		if (!self.eat(COMMA)! && !self.eat(SEMICOLON)!)
+		{
+			if (self.tok.kind != RBRACE && !self.tok.nl_before) return self.unexpected()~;
+		}
+	}
+	self.expect(RBRACE)!;
+	n.list = self.finish(m);
+	return n;
+}
+
+<* Parse `match (expr) { pat1, pat2 => body, _ => body }`. *>
+fn Node*? Parser.parse_match(&self)
+{
+	Token t = self.tok;
+	self.advance()!; // `match`
+	Node* n = self.node(MATCH, &t);
+	self.expect(LPAREN)!;
+	n.a = self.parse_expression()!;
+	self.expect(RPAREN)!;
+	self.expect(LBRACE)!;
+	sz m = self.scratch.len();
+	bool seen_default = false;
+	while (self.tok.kind != RBRACE && self.tok.kind != EOF)
+	{
+		Token at = self.tok;
+		Node* arm = self.node(MATCH_ARM, &at);
+		if (self.at_word("_") && self.peek()!.kind == ARROW)
+		{
+			if (seen_default) return self.fail_at(&at, "duplicate wildcard '_' arm in match")~;
+			seen_default = true;
+			arm.flags.is_default = true;
+			self.advance()!;
+		}
+		else
+		{
+			sz pm = self.scratch.len();
+			bool was_pat = self.in_match_pattern;
+			self.in_match_pattern = true;
+			while (true)
+			{
+				Node*? pat = self.parse_assignment();
+				if (catch err = pat)
+				{
+					self.in_match_pattern = was_pat;
+					return err~;
+				}
+				self.scratch.push(pat);
+				if (self.tok.kind == COMMA)
+				{
+					self.advance()!;
+					continue;
+				}
+				break;
+			}
+			self.in_match_pattern = was_pat;
+			arm.list = self.finish(pm);
+		}
+		self.expect(ARROW)!;
+		if (self.tok.kind == LBRACE)
+		{
+			arm.a = self.parse_block()!;
+			arm.flags.expression_body = false;
+			(void)self.eat(COMMA)!;
+		}
+		else
+		{
+			arm.a = self.parse_assignment()!;
+			arm.flags.expression_body = true;
+			if (!self.eat(COMMA)! && self.tok.kind != RBRACE) return self.unexpected()~;
+		}
+		self.scratch.push(arm);
+	}
+	self.expect(RBRACE)!;
+	n.list = self.finish(m);
+	return n;
 }

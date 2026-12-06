@@ -42,6 +42,10 @@ fn uint key_hash32(Value v)
 	{
 		return v.as_string().hash_code();
 	}
+	else if (v.is_vec())
+	{
+		return vec_hash(v.as_vec());
+	}
 	else
 	{
 		bits = (ulong)v;

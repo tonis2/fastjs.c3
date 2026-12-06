@@ -513,6 +513,55 @@ fn void Engine.push(&self, Value array, Value v)
 	self.vm.heap.touch(a);
 }
 
+<* True when v is a native vec2, vec3, or vec4 value. *>
+fn bool is_vec(Value v) @inline => v.is_vec();
+
+<* Component count (2, 3, or 4) of a native vector value, or 0 if not a vector. *>
+fn char vec_dims(Value v) @inline => v.is_vec() ? v.as_vec().dims : 0;
+
+<*
+ Read the 4 SIMD float lanes of a native vector value (unused lanes are 0.0f).
+
+ @require v.is_vec() : "Not a vector value"
+*>
+fn float[<4>] vec_lanes(Value v) @inline => v.as_vec().v;
+
+<*
+ Allocate a native immutable vec2 value.
+
+ @return? THREW
+*>
+fn Value? Engine.vec2(&self, float x, float y)
+{
+	JsVec*? v = self.vm.heap.new_vec(2, { x, y, 0, 0 });
+	if (catch v) return self.vm.oom()~;
+	return rt::vec_value(v);
+}
+
+<*
+ Allocate a native immutable vec3 value.
+
+ @return? THREW
+*>
+fn Value? Engine.vec3(&self, float x, float y, float z)
+{
+	JsVec*? v = self.vm.heap.new_vec(3, { x, y, z, 0 });
+	if (catch v) return self.vm.oom()~;
+	return rt::vec_value(v);
+}
+
+<*
+ Allocate a native immutable vec4 value.
+
+ @return? THREW
+*>
+fn Value? Engine.vec4(&self, float x, float y, float z, float w)
+{
+	JsVec*? v = self.vm.heap.new_vec(4, { x, y, z, w });
+	if (catch v) return self.vm.oom()~;
+	return rt::vec_value(v);
+}
+
 <*
  A new Error with message.
 

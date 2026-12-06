@@ -142,6 +142,40 @@ enum Op : char
 	AWAIT,          // A    suspend until r[a] settles; on resume r[a] = its value, or its reason is thrown
 	YSTEP,          // AsBx yield* step: send r[a+2] with mode r[a+3] to iterator r[a] (next method r[a+1]);
 	                //      r[a+2] = the result's value; jump when done (r[a+3] stays 2 for a return)
+	MATH_OP,        // ABC  r[a] = MathIntrinsic[c](r[b..])
+	FORRANGE_PREP,      // AsBx r[a] = toInt32(r[a]), r[a+1] = toInt32(r[a+1]); if r[a] >= r[a+1] jump
+	FORRANGE_PREP_INC,  // AsBx same, inclusive: if r[a] > r[a+1] jump
+	FORRANGE_STEP,      // AsBx r[a]++; if r[a] < r[a+1] jump back
+	FORRANGE_STEP_INC,  // AsBx if r[a] < r[a+1] { r[a]++; jump back }
+	SWITCH_TABLE,       // ABx  r[a] is int discriminant -> jump_tables[bx] O(1) pc dispatch
+	BUILD_ENUM,         // AB   finalize enum object r[a]: add non-enumerable .name(v) and freeze
+}
+
+<*
+ Direct bytecode intrinsics for hot unshadowed `Math.*` calls.
+*>
+enum MathIntrinsic : char (String name, uint arity)
+{
+	FLOOR { "floor", 1 },
+	CEIL { "ceil", 1 },
+	ROUND { "round", 1 },
+	TRUNC { "trunc", 1 },
+	ABS { "abs", 1 },
+	SQRT { "sqrt", 1 },
+	SIN { "sin", 1 },
+	COS { "cos", 1 },
+	FRACT { "fract", 1 },
+	MIN { "min", 2 },
+	MAX { "max", 2 },
+	HYPOT { "hypot", 2 },
+	ATAN2 { "atan2", 2 },
+	ANGLE_DIFF { "angleDiff", 2 },
+	IMUL { "imul", 2 },
+	POW { "pow", 2 },
+	CLAMP { "clamp", 3 },
+	LERP { "lerp", 3 },
+	SMOOTHSTEP { "smoothstep", 3 },
+	DAMP { "damp", 4 },
 }
 
 macro uint encode_abc(Op op, uint a, uint b, uint c) => (uint)op | a << 8 | b << 16 | c << 24;
@@ -172,6 +206,8 @@ enum IcKind : char
 	ARRAY_LENGTH,
 	// SETPROP/INITPROP that adds the property: shape -> new_shape.
 	ADD,
+	// JsStructView field direct read/write cached by (shape, struct_type_id, field index).
+	STRUCT_FIELD,
 }
 
 <*
@@ -185,6 +221,7 @@ struct IcEntry
 	Shape* holder_shape;
 	Shape* new_shape;
 	uint slot;
+	uint struct_type_id;
 	IcKind kind;
 }
 
@@ -197,6 +234,18 @@ struct Handler
 	uint end;
 	uint handler;
 	uint reg;
+}
+
+<*
+ Dense integer jump table for `match` (and `switch`): maps int discriminant in
+ `[min_val, min_val + count)` directly to target PCs via `FunctionProto.jump_targets`.
+*>
+struct JumpTable
+{
+	int min_val;
+	uint default_pc;
+	uint offset;
+	uint count;
 }
 
 <*
@@ -241,6 +290,8 @@ struct FunctionProto
 	FunctionProto*[] protos;
 	CaptureSource[] captures;
 	Handler[] handlers;
+	JumpTable[] jump_tables;
+	uint[] jump_targets;
 	// Sorted by pc; only read when a call or iteration fails. Their text is
 	// slices of `site_text`, which the proto owns.
 	SiteName[] site_names;
@@ -353,12 +404,20 @@ fn void FunctionProto.dump(&self, int depth = 0)
 			case JMPNOTNULLISH:
 			case JMPNOTUNDEF:
 			case FORNEXT:
+			case FORRANGE_PREP:
+			case FORRANGE_PREP_INC:
+			case FORRANGE_STEP:
+			case FORRANGE_STEP_INC:
 			case YSTEP:
 			case YSEND:
 			case YRESULT:
 				io::printf("%d %d  -> %d", ins_a(ins), ins_sbx(ins), (int)pc + 1 + ins_sbx(ins));
+			case SWITCH_TABLE:
+				io::printf("%d table[%d]", ins_a(ins), ins_bx(ins));
 			case JMP:
 				io::printf("-> %d", (int)pc + 1 + ins_sax(ins));
+			case MATH_OP:
+				io::printf("%d %d %s", ins_a(ins), ins_b(ins), MathIntrinsic::from_ordinal(ins_c(ins)).name);
 			default:
 				io::printf("%d %d %d", ins_a(ins), ins_b(ins), ins_c(ins));
 		}

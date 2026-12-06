@@ -401,6 +401,38 @@ fn void Vm.detach_buffer(&self, JsArrayBuffer* b)
 	{
 		if (h.kind != OBJECT) continue;
 		JsObject* o = (JsObject*)h;
+		if (o.kind == BINARY_READER)
+		{
+			JsBinaryReader* r = (JsBinaryReader*)o;
+			if (r.buffer == b)
+			{
+				r.data = null;
+				r.pos = 0;
+				r.end = 0;
+			}
+			continue;
+		}
+		if (o.kind == STRUCT_VIEW)
+		{
+			JsStructView* sv = (JsStructView*)o;
+			if (sv.buffer == b)
+			{
+				sv.data = null;
+				sv.byte_offset = 0;
+			}
+			continue;
+		}
+		if (o.kind == STRUCT_ARRAY)
+		{
+			JsStructArray* sa = (JsStructArray*)o;
+			if (sa.buffer == b)
+			{
+				sa.data = null;
+				sa.byte_offset = 0;
+				sa.length = 0;
+			}
+			continue;
+		}
 		if (o.kind != TYPED_ARRAY && o.kind != DATA_VIEW) continue;
 		JsTypedArray* t = (JsTypedArray*)o;
 		if (t.buffer != b) continue;

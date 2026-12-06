@@ -1,0 +1,17 @@
+enum vals: 0 1 2 10 11 12
+enum flags: 1 2 4 8 6
+enum name: IDLE ATTACK CAST undefined
+enum keys: IDLE,WALK,RUN,ATTACK,CAST,HIT
+enum frozen: true
+match enum: stand move move swing spell hurt other other
+match str: 10 20 20 1
+match none: undefined
+match stmt: two
+re match: 123
+range ..: 0,1,2,3,4
+range ..=: 0,1,2,3,4,5
+range edge: 0 5
+range ctrl: 1,3,5,7
+range capture: 10,20,30,40
+range label: 2,1
+dot compat: 1

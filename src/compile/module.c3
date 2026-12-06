@@ -158,6 +158,9 @@ fn void declared_names(Node* decl, FuncInfo* info, List {ModuleExport}* out)
 			out.push({ .name = decl.name.copy(mem), .cell = cell_of(info, find_binding(info, decl.name)) });
 		case CLASS:
 			out.push({ .name = decl.name.copy(mem), .cell = cell_of(info, decl.d.sema) });
+		case ENUM_DECL:
+		case STRUCT_DECL:
+			out.push({ .name = decl.name.copy(mem), .cell = cell_of(info, decl.sema) });
 		default:
 			break;
 	}

@@ -1,0 +1,61 @@
+empty: 0 0 0
+chained: true 5 5 01 7f ff 00 ff
+grown: 300 0 127 255 43
+after reset: 0 0 5 01 7f ff 00 ff
+reuse independent: 01 7f ff 00 ff | aa bb
+uint32: 0 1 127 128 300 16384 2147483647 4294967295 -1 eof: true
+neg10 len: 30
+int32 from 10B: -1 -42 -2147483648 eof: true
+uint32 from 10B: 4294967295
+sint32: 0,-1,1,-2,2,127,-128,100000,-100000,2147483647,-2147483648 eof: true
+uint64: 0 1 127 128 4294967296 1733525481999 9007199254740991 eof: true
+varint64(-1) bytes: ff ff ff ff ff ff ff ff ff 01
+int64: 0 -1 -2 -1000000000000 -9007199254740991 9007199254740991 eof: true
+sint64: 0,-1,1,-2,2,1733525481999,-1733525481999,9007199254740991,-9007199254740991 eof: true
+le32 bytes: 78 56 34 12
+u8: 85
+fixed32/sfixed32: 305419896 4294967295 -1 -2147483648
+fixed64/sfixed64: 0 1733525481999 9007199254740991 -1 -1733525481999 -9007199254740991
+float32: 1.5 -0.25 Infinity -Infinity true
+float64: true true true true true eof: true
+nonfinite64: 0 0 0 5076964154930102000 13369779918779450000 0 0 eof: true
+forged nan safe: true
+bools: false true true true eof: true
+bytes: 63 0e 0f 10 | 0 | 10 10 19 | 10 11 12 | 01 02 03 04 orig: 13 eof: true
+strings roundtrip: true,true,true,true,true,true coerced: 12345 raw utf8: raw🚀end eof: true
+encodeUtf8: 41 c3 a9 e2 82 ac f0 9f 9a 80 decodeUtf8: Aé€🚀
+decodeUtf8 slice: é€ empty: true
+decodeUtf8 ab: 🚀
+decodeUtf8 dv: Aé
+encodeUtf8 empty: 0
+malformed utf8: true
+reader ab: 5 0 5 12 13 2 3
+after seek 0: 12 1
+at end: true 0
+reader dv: 3 16 17 18 true
+reader sub: 2 14 15 true
+outer done: true emptySub: true final: 777
+subreader: 42 nested🚀 eof: true
+orphan subreader: alive-after-gc deep-leaf 7 true 999 true
+no new writer: true
+no new reader: true
+bad cap neg: true
+bad cap nan: true
+bad writer this: true
+bad reader this: true
+bad reader arg: true
+bad writer bytes: true
+bad reader off: true
+bad reader len: true
+bad pos set: true true true true
+trunc empty: true true true true true true true true true true
+trunc varint: true pos preserved: 0
+11B varint: true pos preserved: 0
+10B overflow: true pos preserved: 0
+trunc bytes: true 0
+trunc string: true 0
+trunc subreader: true 0
+trunc skip LEN: true 0
+bad wire: true true true true true true
+trunc skip fixed: true true
+rawBytes/utf8 oob: true true true true

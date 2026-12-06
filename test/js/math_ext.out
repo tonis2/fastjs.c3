@@ -1,0 +1,10 @@
+clamp: 5 0 10 true
+lerp: 10 12.5 20
+damp: true true true
+angleDiff: true true true true true true
+smoothstep: 0 0 0.5 1 1
+fract: true true 0
+consts: true true true
+dynamic: 5 4 true 0.5 true true
+shadowed: 999,-42
+edge: -Infinity Infinity true true 2147483648 5

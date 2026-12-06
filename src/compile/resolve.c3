@@ -13,6 +13,8 @@ enum BindingKind : char
 	CATCH,
 	// A named function expression's own name, visible only inside it.
 	SELF,
+	ENUM,
+	STRUCT,
 }
 
 struct Binding
@@ -113,7 +115,7 @@ fn Binding*? Resolver.declare(&self, String name, BindingKind kind, Node* decl)
 	{
 		JsString* atom = self.vm.heap.atom(name) ?? self.fail(decl, "out of memory")~!;
 		b.is_slot = true;
-		b.slot = self.vm.slot_for(atom, kind == CONST);
+		b.slot = self.vm.slot_for(atom, kind == CONST || kind == ENUM || kind == STRUCT);
 	}
 	self.scope.bindings.push(b);
 	return b;
@@ -218,6 +220,10 @@ fn void? Resolver.hoist_one(&self, Node* s)
 			Node* decl_id = self.synth(IDENT, s, s.name);
 			decl_id.sema = self.declare(s.name, CLASS, s)!;
 			s.d = decl_id;
+		case ENUM_DECL:
+			s.sema = self.declare(s.name, ENUM, s)!;
+		case STRUCT_DECL:
+			s.sema = self.declare(s.name, STRUCT, s)!;
 		case EXPORT:
 			if (s.a) self.hoist_one(s.a)!;
 		case EXPORT_DEFAULT:
@@ -273,7 +279,7 @@ fn void? Resolver.reference(&self, Node* ident)
 			if (!f.captures.contains(b)) f.captures.push(b);
 		}
 	}
-	bool lexical = b.kind == LET || b.kind == CONST || b.kind == CLASS;
+	bool lexical = b.kind == LET || b.kind == CONST || b.kind == CLASS || b.kind == ENUM || b.kind == STRUCT;
 	if (lexical && (b.func != self.func || !b.declared))
 	{
 		ident.flags.needs_tdz = true;
@@ -475,6 +481,34 @@ fn void? Resolver.visit(&self, Node* n)
 			}
 			self.visit(n.d)!;
 			self.pop_scope();
+		case FOR_RANGE:
+			n.sema = self.push_scope();
+			if (n.a.kind == VAR_DECL)
+			{
+				self.hoist_one(n.a)!;
+				self.visit(n.b)!;
+				self.visit(n.c)!;
+				self.mark_declared(n.a.list[0].a);
+				self.visit_pattern_parts(n.a.list[0].a)!;
+			}
+			else
+			{
+				self.visit(n.b)!;
+				self.visit(n.c)!;
+				self.visit_target(n.a)!;
+			}
+			self.visit(n.d)!;
+			self.pop_scope();
+		case ENUM_DECL:
+		case STRUCT_DECL:
+			((Binding*)n.sema).declared = true;
+		case MATCH:
+			self.visit(n.a)!;
+			foreach (arm : n.list)
+			{
+				foreach (pat : arm.list) self.visit(pat)!;
+				self.visit(arm.a)!;
+			}
 		case TRY:
 			self.visit(n.a)!;
 			if (n.c)

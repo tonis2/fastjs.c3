@@ -12,6 +12,7 @@ const ulong TAG_SPECIAL = 0xFFFA;
 const ulong TAG_STRING = 0xFFFB;
 const ulong TAG_OBJECT = 0xFFFC;
 const ulong TAG_SYMBOL = 0xFFFD;
+const ulong TAG_VEC = 0xFFFE;
 const ulong PAYLOAD_MASK = 0x0000_FFFF_FFFF_FFFF;
 const ulong CANONICAL_NAN = 0x7FF8_0000_0000_0000;
 
@@ -31,6 +32,7 @@ fn bool Value.is_number(self) @inline => self.is_double() || self.is_int();
 fn bool Value.is_string(self) @inline => (ulong)self >> 48 == TAG_STRING;
 fn bool Value.is_object(self) @inline => (ulong)self >> 48 == TAG_OBJECT;
 fn bool Value.is_symbol(self) @inline => (ulong)self >> 48 == TAG_SYMBOL;
+fn bool Value.is_vec(self) @inline => (ulong)self >> 48 == TAG_VEC;
 fn bool Value.is_undefined(self) @inline => self == UNDEFINED;
 fn bool Value.is_null(self) @inline => self == NULL;
 fn bool Value.is_nullish(self) @inline => self == UNDEFINED || self == NULL;
@@ -42,6 +44,7 @@ fn double Value.as_double(self) @inline => bitcast((ulong)self, double);
 fn bool Value.as_bool(self) @inline => self == TRUE;
 fn void* Value.as_pointer(self) @inline => (void*)(uptr)((ulong)self & PAYLOAD_MASK);
 fn JsString* Value.as_string(self) @inline => (JsString*)(uptr)((ulong)self & PAYLOAD_MASK);
+fn JsVec* Value.as_vec(self) @inline => (JsVec*)(uptr)((ulong)self & PAYLOAD_MASK);
 
 <*
  The numeric value of an int or double.
@@ -75,6 +78,7 @@ fn Value double_value(double d) @inline
 fn Value integer(int i) @inline => (Value)(TAG_INT << 48 | (ulong)(uint)i);
 fn Value boolean(bool b) @inline => b ? TRUE : FALSE;
 fn Value string_value(JsString* s) @inline => (Value)(TAG_STRING << 48 | (ulong)(uptr)s);
+fn Value vec_value(JsVec* v) @inline => pointer_value(TAG_VEC, v);
 fn Value pointer_value(ulong tag, void* p) @inline => (Value)(tag << 48 | (ulong)(uptr)p);
 
 enum HeapKind : char
@@ -86,6 +90,8 @@ enum HeapKind : char
 	SHAPE,
 	// A JsStrBuf: the units of strings built by appending.
 	STRBUF,
+	// Immutable float[<4>] vector value (vec2/vec3/vec4).
+	VEC,
 }
 
 <*

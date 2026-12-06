@@ -154,6 +154,50 @@ fn void Printer.statement_inline(&self, Node* n)
 			self.put(") ");
 			self.body(n.d);
 			self.put("\n");
+		case FOR_RANGE:
+			self.put("for (");
+			if (n.a.kind == VAR_DECL)
+			{
+				self.declaration(n.a);
+			}
+			else
+			{
+				self.pattern(n.a);
+			}
+			self.put(" of ");
+			self.expr(n.b);
+			self.put(n.flags.inclusive ? " ..= " : " .. ");
+			self.expr(n.c);
+			self.put(") ");
+			self.body(n.d);
+			self.put("\n");
+		case ENUM_DECL:
+			self.put("enum ");
+			self.put(n.name);
+			self.put(" { ");
+			foreach (i, m : n.list)
+			{
+				if (i > 0) self.put(", ");
+				self.put(m.name);
+				if (m.a)
+				{
+					self.put(" = ");
+					self.expr(m.a);
+				}
+			}
+			self.put(" }\n");
+		case STRUCT_DECL:
+			self.put("struct ");
+			self.put(n.name);
+			self.put(" { ");
+			foreach (i, f : n.list)
+			{
+				if (i > 0) self.put(", ");
+				self.put(f.name);
+				self.put(": ");
+				self.put(f.a.name);
+			}
+			self.put(" }\n");
 		case WHILE:
 			self.put("while (");
 			self.expr(n.a);
@@ -729,6 +773,36 @@ fn void Printer.expr(&self, Node* n)
 			self.put("import(");
 			self.expr(n.a);
 			self.put(")");
+		case MATCH:
+			self.put("match (");
+			self.expr(n.a);
+			self.put(") { ");
+			foreach (i, arm : n.list)
+			{
+				if (i > 0) self.put(", ");
+				if (arm.flags.is_default)
+				{
+					self.put("_");
+				}
+				else
+				{
+					foreach (pi, pat : arm.list)
+					{
+						if (pi > 0) self.put(", ");
+						self.expr(pat);
+					}
+				}
+				self.put(" => ");
+				if (arm.flags.expression_body)
+				{
+					self.expr(arm.a);
+				}
+				else
+				{
+					self.block(arm.a);
+				}
+			}
+			self.put(" }");
 		case ARRAY_PATTERN:
 		case OBJECT_PATTERN:
 		case ASSIGN_PATTERN:

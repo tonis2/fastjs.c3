@@ -10,7 +10,7 @@ fn bool truthy(Value v)
 			double d = v.as_double();
 			return d == d && d != 0;
 		case v.is_string(): return v.as_string().len > 0;
-		case v.is_object() || v.is_symbol(): return true;
+		case v.is_object() || v.is_symbol() || v.is_vec(): return true;
 		default: return v == TRUE;
 	}
 }
@@ -51,6 +51,7 @@ fn double? Vm.to_number(&self, Value v)
 		case v.is_null() || v == FALSE: return 0;
 		case v == TRUE: return 1;
 		case v.is_symbol(): return self.throw_error(TYPE_ERROR, "Cannot convert a Symbol value to a number")~;
+		case v.is_vec(): return double::nan;
 		default: return self.to_number(self.to_primitive(v)!);
 	}
 }
@@ -77,6 +78,7 @@ fn JsString*? Vm.to_string(&self, Value v)
 		case v == TRUE: return self.atoms.true_str.as_string();
 		case v == FALSE: return self.atoms.false_str.as_string();
 		case v.is_symbol(): return self.throw_error(TYPE_ERROR, "Cannot convert a Symbol value to a string")~;
+		case v.is_vec(): return self.vec_to_string(v.as_vec());
 		default: return self.to_string(self.to_primitive(v, true)!);
 	}
 }
@@ -168,6 +170,7 @@ fn bool strict_equals(Value a, Value b)
 		return a.as_number() == b.as_number();
 	}
 	if (a.is_string() && b.is_string()) return a.as_string().equals(b.as_string());
+	if (a.is_vec() && b.is_vec()) return vec_equals(a.as_vec(), b.as_vec());
 	return a == b;
 }
 
@@ -183,6 +186,7 @@ fn bool? Vm.loose_equals(&self, Value a, Value b)
 		if (a.is_nullish() || b.is_nullish()) return a.is_nullish() && b.is_nullish();
 		if (a.is_object() && b.is_object()) return a == b;
 		if (a.is_symbol() || b.is_symbol()) return a == b;
+		if (a.is_vec() || b.is_vec()) return a.is_vec() && b.is_vec() && vec_equals(a.as_vec(), b.as_vec());
 		switch
 		{
 			case a.is_bool(): a = integer(a == TRUE ? 1 : 0);
@@ -203,6 +207,7 @@ fn bool? Vm.loose_equals(&self, Value a, Value b)
 *>
 fn Value? Vm.add(&self, Value a, Value b)
 {
+	if (a.is_vec() || b.is_vec()) return self.vec_add(a, b);
 	if (a.is_number() && b.is_number()) return double_value(a.as_number() + b.as_number());
 	if (a.is_string() && b.is_string()) return string_value(self.heap.concat(a.as_string(), b.as_string()) ?? self.oom()~);
 	Value pa = self.to_primitive(a, false, true)!;
@@ -306,6 +311,8 @@ fn Value? Vm.get(&self, Value obj, Value key)
 			o = self.boolean_proto;
 		case obj.is_symbol():
 			o = self.symbol_proto;
+		case obj.is_vec():
+			return self.vec_get(obj.as_vec(), key);
 		default:
 			return self.throw_error(TYPE_ERROR, "Cannot read properties of %s (reading '%s')", self.describe(obj), self.key_text(key))~;
 	}
@@ -343,6 +350,14 @@ fn Value? Vm.get_from(&self, JsObject* o, Value key, Value receiver)
 			uint i = (uint)key.as_int();
 			return i < t.length ? t.get(i) : UNDEFINED;
 		}
+		else if (o.kind == STRUCT_VIEW)
+		{
+			return self.struct_view_get((JsStructView*)o, key);
+		}
+		else if (o.kind == STRUCT_ARRAY && key.is_int())
+		{
+			return self.struct_array_get((JsStructArray*)o, (uint)key.as_int());
+		}
 		Shape* s = o.find_own(key);
 		if (s)
 		{
@@ -369,6 +384,11 @@ fn Value? Vm.get_from(&self, JsObject* o, Value key, Value receiver)
 *>
 fn void? Vm.set(&self, Value obj, Value key, Value v)
 {
+	if (obj.is_vec())
+	{
+		(void)self.vec_set_error(key)!;
+		return;
+	}
 	if (!obj.is_object())
 	{
 		if (obj.is_nullish()) return self.throw_error(TYPE_ERROR, "Cannot set properties of %s (setting '%s')", self.describe(obj), self.key_text(key))~;
@@ -376,6 +396,8 @@ fn void? Vm.set(&self, Value obj, Value key, Value v)
 	}
 	JsObject* o = obj.as_object();
 	if (o.is_proxy) return self.proxy_set(o, key, v, obj);
+	if (o.kind == STRUCT_VIEW) return self.struct_view_set((JsStructView*)o, key, v);
+	if (o.kind == STRUCT_ARRAY && key.is_int()) return self.struct_array_set((JsStructArray*)o, (uint)key.as_int(), v);
 	if (o.kind == TYPED_ARRAY && key.is_int())
 	{
 		JsTypedArray* t = (JsTypedArray*)o;
@@ -487,6 +509,7 @@ fn void? Vm.define_accessor(&self, JsObject* o, Value key, Value getter, Value s
 *>
 fn bool? Vm.has_property(&self, Value obj, Value key)
 {
+	if (obj.is_vec()) return self.vec_has(obj.as_vec(), key);
 	if (!obj.is_object()) return self.throw_error(TYPE_ERROR, "Cannot use 'in' operator to search for '%s' in %s", self.key_text(key), self.describe(obj))~;
 	for (JsObject* o = obj.as_object(); o; o = o.proto())
 	{
@@ -498,6 +521,8 @@ fn bool? Vm.has_property(&self, Value obj, Value key)
 			if (key == self.atoms.length) return true;
 		}
 		if (o.kind == TYPED_ARRAY && key.is_int()) return (uint)key.as_int() < ((JsTypedArray*)o).length;
+		if (o.kind == STRUCT_VIEW) return self.struct_view_has((JsStructView*)o, key);
+		if (o.kind == STRUCT_ARRAY && key.is_int()) return (uint)key.as_int() < ((JsStructArray*)o).length;
 		if (o.find_own(key)) return true;
 		if (o.kind == FUNCTION && (key == self.atoms.name || key == self.atoms.length)) return true;
 	}
@@ -518,6 +543,10 @@ fn bool? Vm.delete_property(&self, Value obj, Value key)
 	}
 	JsObject* o = obj.as_object();
 	if (o.is_proxy) return self.proxy_delete(o, key);
+	if (o.kind == STRUCT_VIEW && ((JsStructView*)o).stype.find_field(key))
+	{
+		return self.throw_error(TYPE_ERROR, "Cannot delete field '%s' of struct '%s'", self.key_text(key), ((JsStructView*)o).stype.name)~;
+	}
 	if (o.kind == ARRAY && key.is_int())
 	{
 		JsArray* arr = (JsArray*)o;
@@ -538,11 +567,12 @@ fn bool? Vm.delete_property(&self, Value obj, Value key)
 fn bool? Vm.instance_of(&self, Value v, Value constructor)
 {
 	if (!constructor.is_function()) return self.throw_error(TYPE_ERROR, "Right-hand side of 'instanceof' is not callable")~;
-	if (!v.is_object()) return false;
+	if (!v.is_object() && !v.is_vec()) return false;
 	Value proto = self.get(constructor, self.atoms.prototype)!;
 	if (!proto.is_object()) return self.throw_error(TYPE_ERROR, "Function has non-object prototype in instanceof check")~;
 	JsObject* target = proto.as_object();
-	for (JsObject* o = self.proto_of(v.as_object())!; o; o = self.proto_of(o)!)
+	JsObject* start = v.is_vec() ? self.vec_proto : self.proto_of(v.as_object())!;
+	for (JsObject* o = start; o; o = self.proto_of(o)!)
 	{
 		if (o == target) return true;
 	}
@@ -568,6 +598,11 @@ fn void? Vm.own_keys(&self, JsObject* o, List {Value}* out, bool include_symbols
 	if (o.kind == TYPED_ARRAY)
 	{
 		for (uint i = 0; i < ((JsTypedArray*)o).length; i++) out.push(integer((int)i));
+	}
+	if (o.kind == STRUCT_VIEW) self.struct_view_own_keys((JsStructView*)o, out);
+	if (o.kind == STRUCT_ARRAY)
+	{
+		for (uint i = 0; i < ((JsStructArray*)o).length; i++) out.push(integer((int)i));
 	}
 	uint n = o.shape.count;
 	if (n == 0) return;
@@ -605,6 +640,20 @@ fn void? Vm.own_keys(&self, JsObject* o, List {Value}* out, bool include_symbols
 fn Value? Vm.get_ic(&self, JsObject* o, Value key, IcEntry* ic)
 {
 	if (o.is_proxy) return self.proxy_get(o, key, object_value(o));
+	if (o.kind == STRUCT_VIEW)
+	{
+		JsStructView* sv = (JsStructView*)o;
+		StructField* field = sv.stype.find_field(key);
+		if (field)
+		{
+			uint idx = (uint)(field - sv.stype.fields);
+			*ic = { .shape = o.shape, .slot = idx, .struct_type_id = sv.stype.id, .kind = STRUCT_FIELD };
+			if (!sv.data) return self.throw_error(TYPE_ERROR, "Cannot read field '%s' of detached struct '%s'", self.key_text(key), sv.stype.name)~;
+			return self.struct_read_field(sv.data, field);
+		}
+		return self.struct_view_get(sv, key);
+	}
+	if (o.kind == STRUCT_ARRAY && key.is_int()) return self.struct_array_get((JsStructArray*)o, (uint)key.as_int());
 	Value receiver = object_value(o);
 	if (o.kind == ARRAY && key == self.atoms.length)
 	{
@@ -644,6 +693,21 @@ fn Value? Vm.get_ic(&self, JsObject* o, Value key, IcEntry* ic)
 fn void? Vm.set_ic(&self, JsObject* o, Value key, Value v, IcEntry* ic)
 {
 	if (o.is_proxy) return self.proxy_set(o, key, v, object_value(o));
+	if (o.kind == STRUCT_VIEW)
+	{
+		JsStructView* sv = (JsStructView*)o;
+		StructField* field = sv.stype.find_field(key);
+		if (field)
+		{
+			uint idx = (uint)(field - sv.stype.fields);
+			*ic = { .shape = o.shape, .slot = idx, .struct_type_id = sv.stype.id, .kind = STRUCT_FIELD };
+			if (!sv.data) return self.throw_error(TYPE_ERROR, "Cannot write field '%s' of detached struct '%s'", self.key_text(key), sv.stype.name)~;
+			if (sv.buffer && sv.buffer.immutable) return self.throw_error(TYPE_ERROR, "Cannot write field '%s' of immutable struct '%s'", self.key_text(key), sv.stype.name)~;
+			return self.struct_write_field(sv.data, field, v);
+		}
+		return self.struct_view_set(sv, key, v);
+	}
+	if (o.kind == STRUCT_ARRAY && key.is_int()) return self.struct_array_set((JsStructArray*)o, (uint)key.as_int(), v);
 	if (o.kind == ARRAY && key == self.atoms.length) return self.set(object_value(o), key, v);
 	Shape* s = o.find_own(key);
 	if (s)

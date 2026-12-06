@@ -170,6 +170,103 @@ fn Frame*? Vm.enter_generator(&self, JsCoroutine* c, uint dest, uint exit)
 	return g;
 }
 
+<*
+ Fast numeric coercion for Math intrinsics: avoids method call when already a number.
+
+ @return? THROWN
+*>
+fn double? Vm.fast_num(&self, Value v) @inline
+{
+	if (v.is_number()) return v.as_number();
+	return self.to_number(v);
+}
+
+<*
+ Execute a direct `MATH_OP` bytecode intrinsic without global/property lookup or call-frame overhead.
+
+ @return? THROWN
+*>
+fn Value? Vm.eval_math_op(&self, MathIntrinsic op, Value* args) @inline
+{
+	switch (op)
+	{
+		case FLOOR:
+			if (args[0].is_int()) return args[0];
+			return number(math::floor(self.fast_num(args[0])!));
+		case CEIL:
+			if (args[0].is_int()) return args[0];
+			return number(math::ceil(self.fast_num(args[0])!));
+		case ROUND:
+			if (args[0].is_int()) return args[0];
+			return number(js_round(self.fast_num(args[0])!));
+		case TRUNC:
+			if (args[0].is_int()) return args[0];
+			return number(math::trunc(self.fast_num(args[0])!));
+		case ABS:
+			if (args[0].is_int())
+			{
+				int i = args[0].as_int();
+				if (i != int::min) return integer(i < 0 ? -i : i);
+			}
+			return number(math::abs(self.fast_num(args[0])!));
+		case SQRT:
+			return number(math::sqrt(self.fast_num(args[0])!));
+		case SIN:
+			return number(math::sin(self.fast_num(args[0])!));
+		case COS:
+			return number(math::cos(self.fast_num(args[0])!));
+		case FRACT:
+			if (args[0].is_int()) return integer(0);
+			return number(math_fract(self.fast_num(args[0])!));
+		case MIN:
+			if (args[0].is_int() && args[1].is_int())
+			{
+				int x = args[0].as_int();
+				int y = args[1].as_int();
+				return integer(x < y ? x : y);
+			}
+			double x = self.fast_num(args[0])!;
+			double y = self.fast_num(args[1])!;
+			if (x != x || y != y) return double_value(double::nan);
+			if (x == 0 && y == 0) return (bitcast(x, ulong) | bitcast(y, ulong)) != 0 ? double_value(-0.0) : integer(0);
+			return number(x < y ? x : y);
+		case MAX:
+			if (args[0].is_int() && args[1].is_int())
+			{
+				int x = args[0].as_int();
+				int y = args[1].as_int();
+				return integer(x > y ? x : y);
+			}
+			double x = self.fast_num(args[0])!;
+			double y = self.fast_num(args[1])!;
+			if (x != x || y != y) return double_value(double::nan);
+			if (x == 0 && y == 0) return (bitcast(x, ulong) & bitcast(y, ulong)) != 0 ? double_value(-0.0) : integer(0);
+			return number(x > y ? x : y);
+		case HYPOT:
+			double x = self.fast_num(args[0])!;
+			double y = self.fast_num(args[1])!;
+			if (x == double::inf || x == -double::inf || y == double::inf || y == -double::inf) return double_value(double::inf);
+			if (x != x || y != y) return double_value(double::nan);
+			return number(math::sqrt(x * x + y * y));
+		case ATAN2:
+			return number(math::atan2(self.fast_num(args[0])!, self.fast_num(args[1])!));
+		case ANGLE_DIFF:
+			return number(math_angle_diff(self.fast_num(args[0])!, self.fast_num(args[1])!));
+		case IMUL:
+			return integer(self.to_int32(args[0])! * self.to_int32(args[1])!);
+		case POW:
+			return number(js_pow(self.fast_num(args[0])!, self.fast_num(args[1])!));
+		case CLAMP:
+			return number(math_clamp(self.fast_num(args[0])!, self.fast_num(args[1])!, self.fast_num(args[2])!));
+		case LERP:
+			return number(math_lerp(self.fast_num(args[0])!, self.fast_num(args[1])!, self.fast_num(args[2])!));
+		case SMOOTHSTEP:
+			return number(math_smoothstep(self.fast_num(args[0])!, self.fast_num(args[1])!, self.fast_num(args[2])!));
+		case DAMP:
+			return number(math_damp(self.fast_num(args[0])!, self.fast_num(args[1])!, self.fast_num(args[2])!, self.fast_num(args[3])!));
+	}
+}
+
 fn Value int_or_double(long v) @inline
 {
 	if (v >= int::min && v <= int::max) return integer((int)v);
@@ -184,6 +281,7 @@ fn Value int_or_double(long v) @inline
 fn Value? Vm.arith(&self, Op op, Value b, Value c)
 {
 	if (op == ADD) return self.add(b, c);
+	if (b.is_vec() || c.is_vec()) return self.vec_arith(op, b, c);
 	switch (op)
 	{
 		case BAND:
@@ -624,11 +722,11 @@ fn Value? Vm.run(&self)
 			case SEQ:
 				Value b = r[ins_b(ins)];
 				Value c = r[ins_c(ins)];
-				r[a] = boolean(b == c ? (b.is_double() ? b.as_double() == b.as_double() : true) : strict_equals(b, c));
+				r[a] = boolean(b == c ? (b.is_double() ? b.as_double() == b.as_double() : (b.is_vec() ? vec_equals(b.as_vec(), c.as_vec()) : true)) : strict_equals(b, c));
 			case SNE:
 				Value b = r[ins_b(ins)];
 				Value c = r[ins_c(ins)];
-				r[a] = boolean(!(b == c ? (b.is_double() ? b.as_double() == b.as_double() : true) : strict_equals(b, c)));
+				r[a] = boolean(!(b == c ? (b.is_double() ? b.as_double() == b.as_double() : (b.is_vec() ? vec_equals(b.as_vec(), c.as_vec()) : true)) : strict_equals(b, c)));
 			case EQ:
 			case NE:
 			case LE:
@@ -662,6 +760,10 @@ fn Value? Vm.run(&self)
 				if (b.is_int() && b.as_int() != 0 && b.as_int() != int::min)
 				{
 					r[a] = integer(-b.as_int());
+				}
+				else if (b.is_vec())
+				{
+					r[a] = self.vec_neg(b.as_vec())!;
 				}
 				else
 				{
@@ -862,6 +964,16 @@ fn Value? Vm.run(&self)
 								r[a] = integer((int)((JsTypedArray*)o).length);
 								continue;
 							}
+						case STRUCT_FIELD:
+							if (o.kind == STRUCT_VIEW)
+							{
+								JsStructView* sv = (JsStructView*)o;
+								if (sv.stype.id == ic.struct_type_id && sv.data)
+								{
+									r[a] = self.struct_read_field(sv.data, &sv.stype.fields[ic.slot])!;
+									continue;
+								}
+							}
 						default:
 							break;
 					}
@@ -885,6 +997,15 @@ fn Value? Vm.run(&self)
 						o.slots[ic.slot] = v;
 						self.heap.touch(o);
 						continue;
+					}
+					if (ic.kind == STRUCT_FIELD && o.kind == STRUCT_VIEW)
+					{
+						JsStructView* sv = (JsStructView*)o;
+						if (sv.stype.id == ic.struct_type_id && sv.data && !(sv.buffer && sv.buffer.immutable))
+						{
+							self.struct_write_field(sv.data, &sv.stype.fields[ic.slot], v)!;
+							continue;
+						}
 					}
 					JsObject* proto = o.shape.proto;
 					// A doomed new_shape (dead at the last mark, its cache not yet cleared) must not
@@ -1376,6 +1497,55 @@ fn Value? Vm.run(&self)
 				if (!self.yield_star_send(r + a, true)!) pc = (uint)((int)pc + ins_sbx(ins));
 			case YRESULT:
 				if (self.yield_star_result(r + a)!) pc = (uint)((int)pc + ins_sbx(ins));
+			case MATH_OP:
+				r[a] = self.eval_math_op(MathIntrinsic::from_ordinal(ins_c(ins)), r + ins_b(ins))!;
+			case FORRANGE_PREP:
+				int start_i = self.to_int32(r[a])!;
+				int end_i = self.to_int32(r[a + 1])!;
+				r[a] = integer(start_i);
+				r[a + 1] = integer(end_i);
+				if (start_i >= end_i) pc = (uint)((int)pc + ins_sbx(ins));
+			case FORRANGE_PREP_INC:
+				int start_i = self.to_int32(r[a])!;
+				int end_i = self.to_int32(r[a + 1])!;
+				r[a] = integer(start_i);
+				r[a + 1] = integer(end_i);
+				if (start_i > end_i) pc = (uint)((int)pc + ins_sbx(ins));
+			case FORRANGE_STEP:
+				int cur_i = r[a].as_int() + 1;
+				int end_i = r[a + 1].as_int();
+				if (cur_i < end_i)
+				{
+					r[a] = integer(cur_i);
+					pc = (uint)((int)pc + ins_sbx(ins));
+					self.maybe_gc();
+					if (self.interrupt) self.check_interrupt()!;
+				}
+			case FORRANGE_STEP_INC:
+				int cur_i = r[a].as_int();
+				int end_i = r[a + 1].as_int();
+				if (cur_i < end_i)
+				{
+					r[a] = integer(cur_i + 1);
+					pc = (uint)((int)pc + ins_sbx(ins));
+					self.maybe_gc();
+					if (self.interrupt) self.check_interrupt()!;
+				}
+			case SWITCH_TABLE:
+				JumpTable* jt = &f.proto.jump_tables[ins_bx(ins)];
+				Value v = r[a];
+				if (v.is_int())
+				{
+					long idx = (long)v.as_int() - (long)jt.min_val;
+					if (idx >= 0 && (usz)idx < jt.count)
+					{
+						pc = f.proto.jump_targets[jt.offset + (usz)idx];
+						break;
+					}
+				}
+				pc = jt.default_pc;
+			case BUILD_ENUM:
+				self.finalize_enum(r[a].as_object())!;
 		}
 	}
 }

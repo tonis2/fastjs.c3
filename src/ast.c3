@@ -40,6 +40,8 @@ enum NodeKind : char (String text)
 	AWAIT { "await" },                 // a
 	IMPORT_CALL { "import()" },        // a: the specifier
 	IMPORT_META { "import.meta" },     // module code only
+	MATCH { "match" },                 // a: discriminant, list: MATCH_ARM
+	MATCH_ARM { "match arm" },         // list: patterns (empty + flags.is_default for _), a: body (expr or BLOCK)
 
 	// Patterns, produced from declarations, parameters, or a converted literal.
 	ARRAY_PATTERN { "array pattern" },   // list: patterns, ASSIGN_PATTERN, REST or HOLE
@@ -57,6 +59,7 @@ enum NodeKind : char (String text)
 	IF { "if" },                       // a: test, b: then, c: else
 	FOR { "for" },                     // a: init, b: test, c: update, d: body
 	FOR_OF { "for of" },               // a: VAR_DECL or target, b: iterable, d: body
+	FOR_RANGE { "for range" },         // a: VAR_DECL or target, b: start, c: end, d: body; flags.inclusive for ..=
 	FOR_IN { "for in" },               // a: VAR_DECL or target, b: object, d: body
 	WHILE { "while" },                 // a: test, d: body
 	RETURN { "return" },               // a
@@ -72,6 +75,8 @@ enum NodeKind : char (String text)
 	EXPORT { "export" },               // a: declaration, or list: EXPORT_SPEC; name: `from` specifier
 	EXPORT_SPEC { "export specifier" }, // a: local IDENT, name: exported name
 	EXPORT_DEFAULT { "export default" }, // a: expression, function or class
+	ENUM_DECL { "enum" },              // name, list: PROPERTY (name, number = int val, a = optional init expr)
+	STRUCT_DECL { "struct" },          // name, list: PROPERTY (name, a = type IDENT)
 }
 
 bitstruct NodeFlags : uint
@@ -112,6 +117,10 @@ bitstruct NodeFlags : uint
 	bool accessor;
 	// Set by the resolver on a class that has decorators or accessors: it keeps a hidden decoration state.
 	bool decorated;
+	// FOR_RANGE: inclusive upper bound (`..=`).
+	bool inclusive;
+	// MATCH_ARM: wildcard `_` default arm.
+	bool is_default;
 }
 
 struct Node

@@ -60,6 +60,11 @@ enum ObjectKind : char
 	NATIVE,
 	// A JsDate.
 	DATE,
+	BINARY_WRITER,
+	BINARY_READER,
+	STRUCT_TYPE,
+	STRUCT_VIEW,
+	STRUCT_ARRAY,
 }
 
 struct JsObject
@@ -402,6 +407,10 @@ fn usz extra_size(GcHeader* h)
 				case COROUTINE:
 					JsCoroutine* c = (JsCoroutine*)o;
 					if (c.regs) n += (usz)c.nregs * Value::size;
+				case BINARY_WRITER:
+					n += ((JsBinaryWriter*)o).extra_size();
+				case STRUCT_TYPE:
+					n += ((JsStructType*)o).extra_size();
 				default:
 					break;
 			}
@@ -444,6 +453,10 @@ fn void finalize(GcHeader* h)
 					((JsPromise*)o).reactions.free();
 				case NATIVE:
 					finalize_native((JsNative*)o);
+				case BINARY_WRITER:
+					((JsBinaryWriter*)o).finalize();
+				case STRUCT_TYPE:
+					((JsStructType*)o).finalize();
 				default:
 					break;
 			}

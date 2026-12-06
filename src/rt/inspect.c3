@@ -159,6 +159,11 @@ fn String? Vm.format_value(&self, InspectCtx* ctx, Value v, int recurse)
 			return format_number(v.as_number(), &buf).tcopy();
 		case v.is_symbol():
 			return self.symbol_text(v);
+		case v.is_vec():
+			DString buf;
+			buf.tinit();
+			vec_format(v.as_vec(), &buf);
+			return buf.str_view();
 		case !v.is_object():
 			return self.to_string(v)!.tutf8();
 		default:
@@ -213,10 +218,13 @@ fn String? Vm.format_value(&self, InspectCtx* ctx, Value v, int recurse)
 			Value stack = self.get(v, self.atoms.stack)!;
 			if (stack.is_string()) return stack.as_string().tutf8();
 			return self.to_string(v)!.tutf8();
+		case STRUCT_TYPE:
+			JsStructType* st = (JsStructType*)o;
+			return string::tformat("[StructType: %s (stride=%d)]", st.name, st.stride);
 		default:
 			break;
 	}
-	bool is_array = o.kind == ARRAY || o.kind == TYPED_ARRAY;
+	bool is_array = o.kind == ARRAY || o.kind == TYPED_ARRAY || o.kind == STRUCT_ARRAY;
 	String name = self.constructor_name(o);
 	String open;
 	switch
@@ -226,6 +234,11 @@ fn String? Vm.format_value(&self, InspectCtx* ctx, Value v, int recurse)
 		case o.kind == TYPED_ARRAY:
 			JsTypedArray* t = (JsTypedArray*)o;
 			open = string::tformat("%s(%d) [", name.len ? name : t.tkind.name, t.length);
+		case o.kind == STRUCT_VIEW:
+			open = string::tformat("%s {", ((JsStructView*)o).stype.name);
+		case o.kind == STRUCT_ARRAY:
+			JsStructArray* sa = (JsStructArray*)o;
+			open = string::tformat("%sArray(%d) [", sa.stype.name, sa.length);
 		case o.kind == MAP:
 			JsMap* m = (JsMap*)o;
 			open = string::tformat("%s(%d) {", name.len ? name : m.is_set ? "Set" : "Map", m.live);
@@ -266,6 +279,13 @@ fn String? Vm.format_value(&self, InspectCtx* ctx, Value v, int recurse)
 		uint shown = min(t.length, MAX_ARRAY_LENGTH);
 		for (uint i = 0; i < shown; i++) output.push(self.format_child(ctx, t.get(i), recurse)!);
 		if (t.length > shown) output.push(string::tformat("... %d more item%s", t.length - shown, t.length - shown == 1 ? "" : "s"));
+	}
+	else if (o.kind == STRUCT_ARRAY)
+	{
+		JsStructArray* sa = (JsStructArray*)o;
+		uint shown = min(sa.length, MAX_ARRAY_LENGTH);
+		for (uint i = 0; i < shown; i++) output.push(self.format_child(ctx, self.struct_array_get(sa, i)!, recurse)!);
+		if (sa.length > shown) output.push(string::tformat("... %d more item%s", sa.length - shown, sa.length - shown == 1 ? "" : "s"));
 	}
 	else if (o.kind == MAP)
 	{
@@ -430,7 +450,7 @@ fn List {String}* Vm.group_array_elements(&self, InspectCtx* ctx, List {String}*
 	int total = 0;
 	int max_len = 0;
 	sz count = output.len();
-	uint length = o.kind == ARRAY ? ((JsArray*)o).length : ((JsTypedArray*)o).length;
+	uint length = o.kind == ARRAY ? ((JsArray*)o).length : o.kind == STRUCT_ARRAY ? ((JsStructArray*)o).length : ((JsTypedArray*)o).length;
 	// A trailing "... more items" entry isn't part of the grid.
 	if (length > MAX_ARRAY_LENGTH) count--;
 	const int SEPARATOR_SPACE = 2;

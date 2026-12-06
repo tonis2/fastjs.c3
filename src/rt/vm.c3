@@ -148,6 +148,12 @@ struct Vm
 	JsObject* regexp_proto;
 	JsObject*[TypedKind::len] typed_protos;
 	JsObject* data_view_proto;
+	JsObject* binary_writer_proto;
+	JsObject* binary_reader_proto;
+	JsObject* struct_type_proto;
+	JsObject* struct_view_proto;
+	JsObject* struct_array_proto;
+	uint next_struct_type_id;
 	JsObject* proxy_holder;
 	JsObject* generator_proto;
 	// Prototypes of async and generator functions, whose `constructor`s are AsyncFunction and
@@ -170,6 +176,7 @@ struct Vm
 	Value sym_species;
 	Value sym_to_primitive;
 	JsObject* date_proto;
+	JsObject* vec_proto;
 	// The Promise constructor, which derived promises of plain ones are made with.
 	Value promise_ctor;
 	JsObject* async_generator_proto;
@@ -682,6 +689,8 @@ fn String Vm.describe(&self, Value v)
 			return name.len ? name.tcopy() : "function";
 		case v.is_symbol():
 			return self.symbol_text(v);
+		case v.is_vec():
+			return string::tformat("vec%d", (int)v.as_vec().dims);
 		default: return "object";
 	}
 }
